@@ -16,6 +16,8 @@ import {
   History,
   Undo2,
   X,
+  Search,
+  ChevronDown,
 } from "lucide-react";
 
 // ---------- palette / tokens ----------
@@ -972,6 +974,486 @@ const selectStyle = {
   color: C.text,
 };
 
+// ---------- customer auto-detection & searchable picker ----------
+const COMPANY_STOP_WORDS = new Set([
+  "po", "purchase", "order", "orders", "quotation", "quote", "quotes", "bill", "invoice", "inv",
+  "sales", "sale", "salesbill", "list", "item", "items", "sheet", "sheet1", "sheet2", "sheet3",
+  "copy", "final", "updated", "new", "revised", "rev", "resized", "draft", "temp", "tmp",
+  "pdf", "xlsx", "xls", "csv", "png", "jpg", "jpeg", "webp", "qty", "quantity", "req", "request",
+  "requirement", "requirements", "rfq", "enquiry", "inquiry", "indent", "material", "materials",
+  "product", "products", "cartridge", "cartridges", "toner", "toners", "stationery", "stationary",
+  "housekeeping", "pantry", "consumables", "consumable", "office", "supply", "supplies", "orderlist",
+  "rate", "price", "gst", "tax", "april", "may", "june", "july", "august", "september", "october",
+  "november", "december", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "jan",
+  "feb", "mar", "january", "february", "march", "details", "detail", "report", "summary", "tracker",
+  "dispatch", "format", "template", "sample", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9",
+  "date", "no", "number", "num", "ref", "for", "from", "to", "of", "and", "the",
+]);
+
+const LEGAL_SUFFIX_WORDS = new Set([
+  "pvt", "private", "ltd", "limited", "llp", "inc", "corp", "corporation", "co", "company",
+  "m", "s", "ms", "the", "india", "indian",
+]);
+
+function normPhoneDigits(s) {
+  const digits = String(s ?? "").replace(/\D/g, "");
+  return digits.length >= 10 ? digits.slice(-10) : "";
+}
+
+function stripCompanySuffix(s) {
+  const tokens = normHistoryKey(s)
+    .split(" ")
+    .filter((t) => t && !LEGAL_SUFFIX_WORDS.has(t));
+  return tokens.join(" ");
+}
+
+function isOwnCompanyText(s) {
+  return /office\s*bazz?ar/i.test(String(s ?? ""));
+}
+
+function cleanFilenameToClue(raw) {
+  let s = String(raw ?? "")
+    .replace(/\.[^/.]+$/, "") // drop extension
+    .replace(/\([^)]*\)/g, " ") // drop (1), (copy)
+    .replace(/\b\d{1,4}[.\-_\/]\d{1,2}[.\-_\/]\d{1,4}\b/g, " ") // drop dates
+    .replace(/[^a-zA-Z0-9& ]+/g, " ") // turn underscores/dashes/punctuation into spaces first
+    .replace(/\b[cCrR]\d{1,4}\b/g, " ") // drop cell refs like C18, C254
+    .replace(/\s+/g, " ")
+    .trim();
+  const kept = s
+    .split(" ")
+    .filter((w) => {
+      const lw = w.toLowerCase();
+      if (!lw) return false;
+      if (/^\d+$/.test(lw)) return false;
+      if (COMPANY_STOP_WORDS.has(lw)) return false;
+      if (lw.length === 1 && lw !== "a") return false;
+      return true;
+    });
+  return kept.join(" ").trim();
+}
+
+function extractCluesFromExcel(aoa, headerRow, sourceName, sheetName) {
+  const labeled = [];
+  const standalone = [];
+  const emails = [];
+  const phones = [];
+
+  if (Array.isArray(aoa) && aoa.length > 0) {
+    const scanEnd = Math.min(Math.max(headerRow, 0), 15);
+    const labelRe = /^(?:customer|company|party|client|buyer|bill\s*to|billed\s*to|ship\s*to|account|m\/s\.?|to)(?:\s+name)?\s*[:\-]?\s*(.*)$/i;
+    for (let r = 0; r < scanEnd; r++) {
+      const row = aoa[r] || [];
+      for (let c = 0; c < row.length; c++) {
+        const val = String(row[c] ?? "").trim();
+        if (!val || isOwnCompanyText(val)) continue;
+
+        const emailMatches = val.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g);
+        if (emailMatches) emails.push(...emailMatches);
+        const phoneMatch = val.match(/(?:\+?91[\s\-]?)?[6-9]\d{9}\b/);
+        if (phoneMatch) phones.push(phoneMatch[0]);
+
+        const m = val.match(labelRe);
+        if (m) {
+          let rest = String(m[1] ?? "").trim();
+          if (!rest && c + 1 < row.length) {
+            for (let k = c + 1; k < Math.min(c + 4, row.length); k++) {
+              const nextVal = String(row[k] ?? "").trim();
+              if (nextVal) { rest = nextVal; break; }
+            }
+          }
+          if (rest && !isOwnCompanyText(rest) && rest.length >= 2 && rest.length <= 100 && !/^(quotation|invoice|gst|date|address)/i.test(rest)) {
+            labeled.push(rest);
+          }
+          continue;
+        }
+
+        // Skip generic titles, pure numbers, addresses with pin codes, phone-only cells
+        if (
+          val.length >= 3 &&
+          val.length <= 80 &&
+          /[a-zA-Z]{2,}/.test(val) &&
+          !/^(?:quotation|proforma|estimate|tax\s*invoice|invoice|purchase\s*order|indent|sl\.?\s*no|date|gst(?:in)?|address|phone|mobile|email|chennai|tamil\s*nadu|bangalore|mumbai|hyderabad|delhi|subject|dear\s|kind\s*attn)/i.test(val) &&
+          !/\b60\d{4}\b/.test(val) &&
+          !val.includes("@")
+        ) {
+          standalone.push(val);
+        }
+      }
+    }
+  }
+
+  const fileClue = cleanFilenameToClue(sourceName);
+  const sheetClue = cleanFilenameToClue(sheetName);
+  const filenameClues = [];
+  if (fileClue && !isOwnCompanyText(fileClue) && fileClue.length >= 2) filenameClues.push(fileClue);
+  if (sheetClue && !isOwnCompanyText(sheetClue) && sheetClue.length >= 3 && normHistoryKey(sheetClue) !== normHistoryKey(fileClue)) {
+    filenameClues.push(sheetClue);
+  }
+
+  return { labeled, standalone, filenameClues, emails, phones };
+}
+
+function matchCustomerFromClues({ billTo, aoa, headerRow, sourceName, sheetName, customers }) {
+  if (!Array.isArray(customers) || customers.length === 0) {
+    return { status: "none", query: "", customer: null, matches: [], source: "" };
+  }
+
+  const sheetClues = extractCluesFromExcel(aoa, headerRow, sourceName, sheetName);
+  const allEmails = [billTo?.email, ...sheetClues.emails]
+    .map((e) => String(e ?? "").trim().toLowerCase())
+    .filter(Boolean);
+  const allPhones = [billTo?.mobile, ...sheetClues.phones]
+    .map(normPhoneDigits)
+    .filter(Boolean);
+
+  // Build indexed customer records once per detection run.
+  const indexed = customers.map((c) => {
+    const n = normHistoryKey(c.name);
+    const core = stripCompanySuffix(c.name);
+    return {
+      c,
+      n,
+      core,
+      email: String(c.email ?? "").trim().toLowerCase(),
+      phone: normPhoneDigits(c.mobile),
+    };
+  });
+
+  // 1) Exact email / phone match (only if unambiguous).
+  for (const em of allEmails) {
+    const hits = indexed.filter((x) => x.email && x.email === em);
+    if (hits.length === 1) return { status: "matched", query: hits[0].c.name, customer: hits[0].c, matches: [hits[0].c], source: "email" };
+  }
+  for (const ph of allPhones) {
+    const hits = indexed.filter((x) => x.phone && x.phone === ph);
+    if (hits.length === 1) return { status: "matched", query: hits[0].c.name, customer: hits[0].c, matches: [hits[0].c], source: "mobile" };
+  }
+
+  // Ordered text clues with confidence label.
+  const textClues = [];
+  if (billTo?.company && !isOwnCompanyText(billTo.company)) textClues.push({ text: billTo.company, source: "bill" });
+  sheetClues.labeled.forEach((t) => textClues.push({ text: t, source: "header" }));
+  sheetClues.standalone.forEach((t) => textClues.push({ text: t, source: "header" }));
+  sheetClues.filenameClues.forEach((t) => textClues.push({ text: t, source: "filename" }));
+
+  // 2) Exact normalized name match.
+  for (const clue of textClues) {
+    const cn = normHistoryKey(clue.text);
+    if (!cn || cn.length < 2) continue;
+    const hit = indexed.find((x) => x.n === cn);
+    if (hit) return { status: "matched", query: clue.text, customer: hit.c, matches: [hit.c], source: clue.source };
+  }
+
+  // 3) Core name match (ignoring Pvt Ltd / Limited / LLP / etc.).
+  for (const clue of textClues) {
+    const core = stripCompanySuffix(clue.text);
+    if (!core || core.length < 3) continue;
+    const hits = indexed.filter((x) => x.core && x.core === core);
+    if (hits.length === 1) return { status: "matched", query: clue.text, customer: hits[0].c, matches: [hits[0].c], source: clue.source };
+    if (hits.length > 1 && hits.length <= 20) {
+      return { status: "ambiguous", query: clue.text, customer: null, matches: hits.map((h) => h.c), source: clue.source };
+    }
+  }
+
+  // 4) Whole-word phrase / first-token match for clean clues (e.g. "Sify" from "Sify Cartridge PO.xlsx").
+  for (const clue of textClues) {
+    const cn = normHistoryKey(clue.text);
+    if (!cn || cn.length < 3) continue;
+    const re = new RegExp(`(?:^| )${cn.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?: |$)`);
+    const hits = indexed.filter((x) => re.test(x.n));
+    if (hits.length === 1 && (clue.source === "bill" || clue.source === "header" || cn.length >= 4)) {
+      return { status: "matched", query: clue.text, customer: hits[0].c, matches: [hits[0].c], source: clue.source };
+    }
+    if (hits.length >= 2 && hits.length <= 20) {
+      return { status: "ambiguous", query: clue.text, customer: null, matches: hits.map((h) => h.c), source: clue.source };
+    }
+  }
+
+  // If the file clearly had a billTo company name that isn't saved, pass it back as a hint.
+  if (billTo?.company && !isOwnCompanyText(billTo.company)) {
+    return { status: "not_in_db", query: billTo.company, customer: null, matches: [], source: "bill" };
+  }
+  return { status: "none", query: "", customer: null, matches: [], source: "" };
+}
+
+function rankCustomersForQuery(customers, rawQuery, limit = 40) {
+  const q = normHistoryKey(rawQuery);
+  if (!q) {
+    return { items: customers.slice(0, limit), total: customers.length };
+  }
+  const tokens = q.split(" ").filter(Boolean);
+  const scored = [];
+  for (const c of customers) {
+    const n = normHistoryKey(c.name);
+    const mobile = String(c.mobile ?? "").toLowerCase();
+    const email = String(c.email ?? "").toLowerCase();
+    const hay = `${n} ${mobile} ${email}`;
+    if (!tokens.every((t) => hay.includes(t))) continue;
+
+    let rank = 3;
+    if (n === q) rank = 0;
+    else if (n.startsWith(q)) rank = 1;
+    else if (tokens.every((t) => n.split(" ").some((w) => w.startsWith(t)))) rank = 2;
+    scored.push({ c, rank });
+  }
+  scored.sort((a, b) => a.rank - b.rank || a.c.name.localeCompare(b.c.name));
+  return { items: scored.slice(0, limit).map((s) => s.c), total: scored.length };
+}
+
+function CustomerSearchPicker({
+  customers,
+  loading,
+  selectedCustomer,
+  isAutoDetected,
+  initialQuery,
+  onSelectCustomer,
+  onClearCustomer,
+  highlightMissing,
+}) {
+  const [query, setQuery] = useState(initialQuery || "");
+  const [open, setOpen] = useState(false);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [editing, setEditing] = useState(false);
+  const wrapRef = useRef(null);
+  const inputRef = useRef(null);
+
+  // Sync pre-filled clue when auto-detection finds multiple branches.
+  useEffect(() => {
+    if (!selectedCustomer && initialQuery) {
+      setQuery(initialQuery);
+      setOpen(true);
+      setActiveIdx(0);
+    }
+  }, [initialQuery, selectedCustomer]);
+
+  // Reset editing mode when selection changes externally.
+  useEffect(() => {
+    if (selectedCustomer) {
+      setEditing(false);
+      setOpen(false);
+    }
+  }, [selectedCustomer?.id]);
+
+  // Close dropdown on outside click.
+  useEffect(() => {
+    const onDocDown = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) {
+        setOpen(false);
+        if (selectedCustomer) setEditing(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    return () => document.removeEventListener("mousedown", onDocDown);
+  }, [selectedCustomer]);
+
+  const { items: filtered, total } = useMemo(
+    () => rankCustomersForQuery(customers, query, 40),
+    [customers, query]
+  );
+
+  const pick = (c) => {
+    setQuery("");
+    setOpen(false);
+    setEditing(false);
+    setActiveIdx(0);
+    onSelectCustomer(c);
+  };
+
+  if (selectedCustomer && !editing) {
+    return (
+      <div
+        className="flex-1 px-3 py-2 rounded text-sm flex items-center justify-between gap-2 min-w-0"
+        style={{ backgroundColor: C.card, border: `1px solid ${C.ink}` }}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <Check size={14} style={{ color: C.good, flexShrink: 0 }} />
+          <span className="truncate" style={{ fontWeight: 600, color: C.inkDark }} title={selectedCustomer.name}>
+            {selectedCustomer.name}
+          </span>
+          <span className="text-xs shrink-0" style={{ color: C.muted }}>
+            ({selectedCustomer.product_count} item{Number(selectedCustomer.product_count) === 1 ? "" : "s"})
+          </span>
+          {isAutoDetected && (
+            <span
+              className="text-xs px-1.5 py-0.5 rounded shrink-0"
+              style={{ backgroundColor: C.goldSoft, color: C.inkDark, fontWeight: 600 }}
+            >
+              Auto-detected
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setQuery("");
+              setEditing(true);
+              setOpen(true);
+              setActiveIdx(0);
+              setTimeout(() => inputRef.current?.focus(), 0);
+            }}
+            className="text-xs underline px-1"
+            style={{ color: C.ink, fontWeight: 600 }}
+          >
+            Change
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setQuery("");
+              setEditing(false);
+              setOpen(false);
+              onClearCustomer();
+            }}
+            title="Clear selected customer"
+            aria-label="Clear selected customer"
+            className="p-0.5 rounded"
+            style={{ color: C.muted }}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div ref={wrapRef} className="relative flex-1 min-w-0">
+      <div
+        className="flex items-center gap-2 px-3 py-2 rounded text-sm"
+        style={{
+          backgroundColor: C.card,
+          border: `1px solid ${open ? C.ink : highlightMissing ? C.gold : C.border}`,
+        }}
+      >
+        <Search size={15} style={{ color: C.muted, flexShrink: 0 }} />
+        <input
+          ref={inputRef}
+          type="text"
+          value={query}
+          disabled={loading}
+          onFocus={() => setOpen(true)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setOpen(true);
+            setActiveIdx(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setOpen(true);
+              setActiveIdx((i) => Math.min(i + 1, Math.max(filtered.length - 1, 0)));
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setActiveIdx((i) => Math.max(i - 1, 0));
+            } else if (e.key === "Enter" && open && filtered[activeIdx]) {
+              e.preventDefault();
+              pick(filtered[activeIdx]);
+            } else if (e.key === "Escape") {
+              setOpen(false);
+              if (selectedCustomer) setEditing(false);
+            }
+          }}
+          placeholder={
+            loading
+              ? "Loading saved customers…"
+              : customers.length === 0
+                ? "No saved customers yet — upload purchase history"
+                : `Search company name, mobile, or email… (${customers.length.toLocaleString()} saved)`
+          }
+          className="flex-1 outline-none bg-transparent text-sm min-w-0"
+          style={{ color: C.text }}
+          autoComplete="off"
+        />
+        {query ? (
+          <button
+            type="button"
+            onClick={() => {
+              setQuery("");
+              setActiveIdx(0);
+              inputRef.current?.focus();
+            }}
+            aria-label="Clear search text"
+            style={{ color: C.muted }}
+          >
+            <X size={14} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              setOpen((v) => !v);
+              inputRef.current?.focus();
+            }}
+            aria-label="Toggle customer list"
+            style={{ color: C.muted }}
+          >
+            <ChevronDown size={15} />
+          </button>
+        )}
+      </div>
+
+      {open && !loading && (
+        <div
+          className="absolute left-0 right-0 mt-1 rounded shadow-lg overflow-hidden z-30"
+          style={{ backgroundColor: C.card, border: `1px solid ${C.border}`, maxHeight: 280, overflowY: "auto" }}
+        >
+          {customers.length === 0 ? (
+            <div className="px-3 py-3 text-xs" style={{ color: C.muted }}>
+              No saved customers yet. Upload history in Purchase History first.
+            </div>
+          ) : filtered.length === 0 ? (
+            <div className="px-3 py-3 text-xs" style={{ color: C.muted }}>
+              No saved customer matches "{query}". Leave blank to keep uploaded product names as-is.
+            </div>
+          ) : (
+            <>
+              {filtered.map((c, idx) => {
+                const active = idx === activeIdx;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onMouseEnter={() => setActiveIdx(idx)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => pick(c)}
+                    className="w-full text-left px-3 py-2 text-sm flex items-center justify-between gap-2"
+                    style={{
+                      backgroundColor: active ? C.goldSoft : C.card,
+                      color: C.text,
+                      borderBottom: idx < filtered.length - 1 ? `1px solid ${C.paperDark}` : "none",
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate" style={{ fontWeight: 600, color: C.inkDark }}>
+                        {c.name}
+                      </div>
+                      {(c.mobile || c.email) && (
+                        <div className="text-xs truncate" style={{ color: C.muted }}>
+                          {[c.mobile, c.email].filter(Boolean).join(" · ")}
+                        </div>
+                      )}
+                    </div>
+                    <span className="text-xs shrink-0" style={{ color: C.muted }}>
+                      {c.product_count} item{Number(c.product_count) === 1 ? "" : "s"}
+                    </span>
+                  </button>
+                );
+              })}
+              {total > filtered.length && (
+                <div className="px-3 py-1.5 text-xs text-center" style={{ backgroundColor: C.paper, color: C.muted }}>
+                  Showing first {filtered.length} of {total.toLocaleString()} — keep typing to narrow results
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ---------- purchase history modal (Neon Postgres) ----------
 const HISTORY_KEYWORDS = {
   customer: ["customer", "client", "company", "party", "buyer", "customer name", "client name", "party name", "account", "billed to"],
@@ -1601,8 +2083,13 @@ export default function QuotationBuilder() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [selectedCustomerId, setSelectedCustomerId] = useState("");
+  const [customerAutoDetected, setCustomerAutoDetected] = useState(false);
+  const [autoDetectHint, setAutoDetectHint] = useState(null); // { status: "none" | "ambiguous" | "not_in_db", query, count }
   const [matchBusy, setMatchBusy] = useState(false);
   const [matchStatus, setMatchStatus] = useState(null); // { kind: "matched" | "not_found" | "no_matches" | "error", text }
+  const pendingAutoDetectRef = useRef(null);
+  const autoDetectedKeysRef = useRef(new Set());
+  const lastBillToRef = useRef(null);
 
   const loadHistoryCustomers = async () => {
     setHistoryLoading(true);
@@ -1622,15 +2109,37 @@ export default function QuotationBuilder() {
     }
   };
 
+  // Preload saved customers on mount so auto-detection and the Step 3 search bar
+  // are instant when a file is uploaded.
   useEffect(() => {
-    if (step === 3 || showHistoryModal) loadHistoryCustomers();
-  }, [step, showHistoryModal]);
+    loadHistoryCustomers();
+  }, []);
 
-  const runProductMatch = async ({ customerId, customerName, mobile, email, targetItems, silentIfUnconfigured = false }) => {
+  useEffect(() => {
+    if (showHistoryModal) loadHistoryCustomers();
+  }, [showHistoryModal]);
+
+  const revertAllMatchesList = (list) =>
+    (list || []).map((it) =>
+      it.matchedFromHistory && it.originalMaterial
+        ? { ...it, material: it.originalMaterial, originalMaterial: null, matchedFromHistory: false, matchMethod: null }
+        : it
+    );
+
+  const runProductMatch = async ({
+    customerId,
+    customerName,
+    mobile,
+    email,
+    targetItems,
+    silentIfUnconfigured = false,
+    autoDetected = false,
+    forceSetCompany = false,
+  }) => {
     const list = targetItems || items;
     if (!list || list.length === 0) return;
     if (!customerId && !customerName && !mobile && !email) {
-      setMatchStatus({ kind: "error", text: "Select a saved customer first to match against previous purchases." });
+      setMatchStatus({ kind: "error", text: "Search and select a saved customer first to match against previous purchases." });
       return;
     }
     setMatchBusy(true);
@@ -1655,19 +2164,23 @@ export default function QuotationBuilder() {
         return;
       }
       if (!data.found) {
+        setCustomerAutoDetected(false);
+        setAutoDetectHint({ status: "not_in_db", query: customerName || "", count: 0 });
         setMatchStatus({
           kind: "not_found",
           text: customerName
-            ? `No previous purchases found for "${customerName}" — keeping uploaded product names as-is.`
+            ? `No previous purchases found for "${customerName}" — keeping uploaded product names as-is. You can still search for a company below.`
             : "No previous purchases found for this customer — keeping uploaded product names as-is.",
         });
         return;
       }
       if (data.customer) {
         setSelectedCustomerId(String(data.customer.id));
+        setCustomerAutoDetected(autoDetected);
+        setAutoDetectHint(null);
         setFormInfo((f) => ({
           ...f,
-          toCompany: f.toCompany || data.customer.name || "",
+          toCompany: forceSetCompany ? (data.customer.name || f.toCompany) : (f.toCompany || data.customer.name || ""),
           toMobile: f.toMobile || data.customer.mobile || "",
           toEmail: f.toEmail || data.customer.email || "",
         }));
@@ -1676,7 +2189,7 @@ export default function QuotationBuilder() {
       if (matches.length === 0) {
         setMatchStatus({
           kind: "no_matches",
-          text: `Found "${data.customer?.name}" (${data.customer?.productCount ?? 0} saved items), but none of the uploaded items matched — keeping uploaded names as-is.`,
+          text: `Selected "${data.customer?.name}" (${data.customer?.productCount ?? 0} saved items), but none of the uploaded items matched — keeping uploaded names as-is.`,
         });
         return;
       }
@@ -1696,7 +2209,7 @@ export default function QuotationBuilder() {
       );
       setMatchStatus({
         kind: "matched",
-        text: `Matched ${matches.length} of ${list.length} item${list.length === 1 ? "" : "s"} from "${data.customer?.name}"'s previous purchases. You can revert any row below.`,
+        text: `${autoDetected ? "Auto-detected " : ""}Matched ${matches.length} of ${list.length} item${list.length === 1 ? "" : "s"} from "${data.customer?.name}"'s previous purchases.`,
       });
     } catch (err) {
       if (!silentIfUnconfigured) {
@@ -1705,6 +2218,138 @@ export default function QuotationBuilder() {
     } finally {
       setMatchBusy(false);
     }
+  };
+
+  // Triggers customer auto-detection once per uploaded file/sheet when entering Step 3.
+  // If historyCustomers is still loading, parks the request in pendingAutoDetectRef and
+  // the effect below executes it automatically as soon as the list arrives.
+  const queueAutoDetectCustomer = ({ key, billTo, aoaRows, hRow, srcName, shName, targetItems }) => {
+    if (!key || autoDetectedKeysRef.current.has(key)) return;
+    pendingAutoDetectRef.current = {
+      key,
+      billTo: billTo || null,
+      aoa: aoaRows || null,
+      headerRow: hRow ?? 0,
+      sourceName: srcName || "",
+      sheetName: shName || "",
+      targetItems: targetItems || [],
+    };
+    setAutoDetectHint(null);
+    if (!historyLoading && historyCustomers.length > 0) {
+      runPendingAutoDetect();
+    } else if (!historyLoading && historyError && billTo && (billTo.company || billTo.mobile || billTo.email)) {
+      // Fallback to server-side exact match if /api/customers couldn't load.
+      autoDetectedKeysRef.current.add(key);
+      pendingAutoDetectRef.current = null;
+      runProductMatch({
+        customerName: billTo.company,
+        mobile: billTo.mobile,
+        email: billTo.email,
+        targetItems,
+        silentIfUnconfigured: true,
+        autoDetected: true,
+      });
+    }
+  };
+
+  const runPendingAutoDetect = () => {
+    const req = pendingAutoDetectRef.current;
+    if (!req || autoDetectedKeysRef.current.has(req.key)) return;
+    autoDetectedKeysRef.current.add(req.key);
+    pendingAutoDetectRef.current = null;
+
+    const result = matchCustomerFromClues({
+      billTo: req.billTo,
+      aoa: req.aoa,
+      headerRow: req.headerRow,
+      sourceName: req.sourceName,
+      sheetName: req.sheetName,
+      customers: historyCustomers,
+    });
+
+    if (result.status === "matched" && result.customer) {
+      setSelectedCustomerId(String(result.customer.id));
+      setCustomerAutoDetected(true);
+      setAutoDetectHint(null);
+      runProductMatch({
+        customerId: result.customer.id,
+        customerName: result.customer.name,
+        targetItems: req.targetItems,
+        silentIfUnconfigured: true,
+        autoDetected: true,
+      });
+    } else if (result.status === "ambiguous") {
+      setSelectedCustomerId("");
+      setCustomerAutoDetected(false);
+      setAutoDetectHint({ status: "ambiguous", query: result.query, count: result.matches.length });
+    } else if (result.status === "not_in_db") {
+      setSelectedCustomerId("");
+      setCustomerAutoDetected(false);
+      setAutoDetectHint({ status: "not_in_db", query: result.query, count: 0 });
+      setMatchStatus({
+        kind: "not_found",
+        text: `No previous purchases found for "${result.query}" — keeping uploaded product names as-is. You can search for another company below.`,
+      });
+    } else {
+      setSelectedCustomerId("");
+      setCustomerAutoDetected(false);
+      setAutoDetectHint({ status: "none", query: "", count: 0 });
+    }
+  };
+
+  useEffect(() => {
+    if (step === 3 && !historyLoading && pendingAutoDetectRef.current) {
+      if (historyCustomers.length > 0) {
+        runPendingAutoDetect();
+      } else if (historyError && pendingAutoDetectRef.current.billTo) {
+        const req = pendingAutoDetectRef.current;
+        autoDetectedKeysRef.current.add(req.key);
+        pendingAutoDetectRef.current = null;
+        runProductMatch({
+          customerName: req.billTo.company,
+          mobile: req.billTo.mobile,
+          email: req.billTo.email,
+          targetItems: req.targetItems,
+          silentIfUnconfigured: true,
+          autoDetected: true,
+        });
+      }
+    }
+  }, [step, historyLoading, historyCustomers, historyError]);
+
+  const handleSelectCustomer = (customer) => {
+    const cleanItems = revertAllMatchesList(items);
+    setItems(cleanItems);
+    setSelectedCustomerId(String(customer.id));
+    setCustomerAutoDetected(false);
+    setAutoDetectHint(null);
+    setFormInfo((f) => ({
+      ...f,
+      toCompany: customer.name || f.toCompany,
+      toMobile: f.toMobile || customer.mobile || "",
+      toEmail: f.toEmail || customer.email || "",
+    }));
+    if (cleanItems.length > 0) {
+      runProductMatch({
+        customerId: customer.id,
+        customerName: customer.name,
+        targetItems: cleanItems,
+        autoDetected: false,
+        forceSetCompany: true,
+      });
+    }
+  };
+
+  const handleClearCustomer = () => {
+    setSelectedCustomerId("");
+    setCustomerAutoDetected(false);
+    setAutoDetectHint({ status: "none", query: "", count: 0 });
+    setMatchStatus(null);
+  };
+
+  const handleRevertAllMatches = () => {
+    setItems((prev) => revertAllMatchesList(prev));
+    setMatchStatus({ kind: "no_matches", text: "Reverted all matched items back to the original uploaded names." });
   };
 
   // Multi-sheet workflow: every sheet in the source workbook is mapped and reviewed
@@ -1762,6 +2407,13 @@ export default function QuotationBuilder() {
         setSheetQueue(allSheets);
         setSheetIndex(0);
         setSheetResults([]);
+        setSelectedCustomerId("");
+        setCustomerAutoDetected(false);
+        setAutoDetectHint(null);
+        setMatchStatus(null);
+        lastBillToRef.current = null;
+        autoDetectedKeysRef.current = new Set();
+        pendingAutoDetectRef.current = null;
         loadSheetForMapping(allSheets[0]);
         setStep(2);
       } catch (err) {
@@ -1812,17 +2464,21 @@ export default function QuotationBuilder() {
         setSheetIndex(0);
         setSheetResults([]);
         setSelectedCustomerId("");
+        setCustomerAutoDetected(false);
+        setAutoDetectHint(null);
         setMatchStatus(null);
+        lastBillToRef.current = billTo || null;
+        autoDetectedKeysRef.current = new Set();
         setStep(3);
-        if (billTo && (billTo.company || billTo.mobile || billTo.email)) {
-          runProductMatch({
-            customerName: billTo.company,
-            mobile: billTo.mobile,
-            email: billTo.email,
-            targetItems: displayItems,
-            silentIfUnconfigured: true,
-          });
-        }
+        queueAutoDetectCustomer({
+          key: `pdf:${file.name}`,
+          billTo: billTo || null,
+          aoaRows: null,
+          hRow: 0,
+          srcName: file.name,
+          shName: "",
+          targetItems: displayItems,
+        });
       } catch (err) {
         const detail = err?.message ? ` (${err.message})` : "";
         setError(
@@ -1973,8 +2629,18 @@ export default function QuotationBuilder() {
       }
       setRawPdfItems(built);
       setUsedAiExtract(true);
-      setItems(repeatMode === "merge" ? mergeDuplicateItems(built) : built);
+      const displayItems = repeatMode === "merge" ? mergeDuplicateItems(built) : built;
+      setItems(displayItems);
       setStep(3);
+      queueAutoDetectCustomer({
+        key: `excel:${sourceName}:${sheetIndex}:${currentSheetName}`,
+        billTo: lastBillToRef.current,
+        aoaRows: aoa,
+        hRow: headerRow,
+        srcName: sourceName,
+        shName: currentSheetName,
+        targetItems: displayItems,
+      });
     } catch (err) {
       const detail = err?.message ? ` (${err.message})` : "";
       setError(`Couldn't extract items from this sheet with AI${detail}. Please try again or map columns manually.`);
@@ -2079,7 +2745,12 @@ export default function QuotationBuilder() {
     setRawPdfItems(null);
     setUsedAiExtract(false);
     setSelectedCustomerId("");
+    setCustomerAutoDetected(false);
+    setAutoDetectHint(null);
     setMatchStatus(null);
+    lastBillToRef.current = null;
+    autoDetectedKeysRef.current = new Set();
+    pendingAutoDetectRef.current = null;
     setDragOverExcel(false);
     setDragOverPdf(false);
     setBillToFound(false);
@@ -2437,7 +3108,18 @@ export default function QuotationBuilder() {
               </button>
               <button
                 disabled={map.material == null}
-                onClick={() => setStep(3)}
+                onClick={() => {
+                  setStep(3);
+                  queueAutoDetectCustomer({
+                    key: `excel:${sourceName}:${sheetIndex}:${currentSheetName}`,
+                    billTo: lastBillToRef.current,
+                    aoaRows: aoa,
+                    hRow: headerRow,
+                    srcName: sourceName,
+                    shName: currentSheetName,
+                    targetItems: items,
+                  });
+                }}
                 className="px-5 py-2 rounded text-sm flex items-center gap-1"
                 style={{
                   backgroundColor: map.material == null ? C.border : C.ink,
@@ -2477,90 +3159,127 @@ export default function QuotationBuilder() {
             )}
 
             {/* Previous customer purchase matching (Neon + GEMINI_API_KEY_2) */}
-            <div className="mt-4 mb-4 p-3.5 rounded" style={{ backgroundColor: C.paper, border: `1px solid ${C.border}` }}>
-              <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
-                <div className="text-sm flex items-center gap-1.5" style={{ fontWeight: 600, color: C.inkDark }}>
-                  <History size={14} style={{ color: C.gold }} /> Match with previous customer purchases
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowHistoryModal(true)}
-                  className="text-xs underline"
-                  style={{ color: C.ink }}
-                >
-                  Manage purchase history
-                </button>
-              </div>
-              <div className="flex flex-col sm:flex-row gap-2">
-                <select
-                  value={selectedCustomerId}
-                  onChange={(e) => { setSelectedCustomerId(e.target.value); setMatchStatus(null); }}
-                  disabled={historyLoading}
-                  className="flex-1 px-3 py-2 rounded text-sm"
-                  style={selectStyle}
-                >
-                  <option value="">
-                    {historyLoading
-                      ? "Loading saved customers…"
-                      : historyCustomers.length === 0
-                        ? "(No saved customers yet — upload history)"
-                        : "— Select a saved customer (optional) —"}
-                  </option>
-                  {historyCustomers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({c.product_count} item{c.product_count === 1 ? "" : "s"})
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => runProductMatch({ customerId: selectedCustomerId, targetItems: items })}
-                  disabled={matchBusy || !selectedCustomerId || items.length === 0}
-                  className="px-4 py-2 rounded text-sm flex items-center justify-center gap-1.5 shrink-0"
-                  style={{
-                    backgroundColor: !selectedCustomerId ? C.border : C.gold,
-                    color: "#fff",
-                    fontWeight: 600,
-                    opacity: matchBusy ? 0.7 : 1,
-                  }}
-                >
-                  <Sparkles size={14} /> {matchBusy ? "Matching…" : "Match with AI"}
-                </button>
-              </div>
-              {matchStatus && (
+            {(() => {
+              const selectedCustomer = historyCustomers.find((c) => String(c.id) === String(selectedCustomerId)) || null;
+              const matchedCount = items.filter((it) => it.matchedFromHistory).length;
+              const highlightMissing = !selectedCustomer && !historyLoading && !matchBusy;
+              return (
                 <div
-                  className="mt-2 px-3 py-2 rounded text-xs flex items-start gap-2"
+                  className="mt-4 mb-4 p-3.5 rounded"
                   style={{
-                    backgroundColor:
-                      matchStatus.kind === "matched"
-                        ? C.goodSoft
-                        : matchStatus.kind === "error"
-                          ? C.dangerSoft
-                          : C.goldSoft,
-                    color:
-                      matchStatus.kind === "matched"
-                        ? C.good
-                        : matchStatus.kind === "error"
-                          ? C.danger
-                          : C.inkDark,
+                    backgroundColor: C.paper,
+                    border: `1px solid ${highlightMissing && autoDetectHint?.status === "ambiguous" ? C.gold : C.border}`,
                   }}
                 >
-                  {matchStatus.kind === "matched" ? (
-                    <Check size={14} style={{ marginTop: 1, flexShrink: 0 }} />
-                  ) : matchStatus.kind === "error" ? (
-                    <AlertTriangle size={14} style={{ marginTop: 1, flexShrink: 0 }} />
-                  ) : (
-                    <Sparkles size={14} style={{ marginTop: 1, flexShrink: 0, color: C.gold }} />
+                  <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                    <div className="text-sm flex items-center gap-1.5" style={{ fontWeight: 600, color: C.inkDark }}>
+                      <History size={14} style={{ color: C.gold }} /> Customer for this quotation (previous purchases)
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowHistoryModal(true)}
+                      className="text-xs underline"
+                      style={{ color: C.ink }}
+                    >
+                      Manage purchase history
+                    </button>
+                  </div>
+
+                  {!selectedCustomer && !historyLoading && autoDetectHint?.status === "ambiguous" && (
+                    <div className="mb-2 text-xs" style={{ color: C.inkDark }}>
+                      Multiple saved customers match <strong>"{autoDetectHint.query}"</strong> ({autoDetectHint.count} found) — pick the exact company below.
+                    </div>
                   )}
-                  <span>{matchStatus.text}</span>
+                  {!selectedCustomer && !historyLoading && autoDetectHint?.status === "none" && !matchStatus && (
+                    <div className="mb-2 text-xs" style={{ color: C.muted }}>
+                      No company name detected in this file — search &amp; select a saved customer below to match previous product names, or leave blank for a new customer.
+                    </div>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <CustomerSearchPicker
+                      customers={historyCustomers}
+                      loading={historyLoading}
+                      selectedCustomer={selectedCustomer}
+                      isAutoDetected={customerAutoDetected}
+                      initialQuery={autoDetectHint?.status === "ambiguous" ? autoDetectHint.query : ""}
+                      onSelectCustomer={handleSelectCustomer}
+                      onClearCustomer={handleClearCustomer}
+                      highlightMissing={highlightMissing && (autoDetectHint?.status === "none" || autoDetectHint?.status === "ambiguous")}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const clean = revertAllMatchesList(items);
+                        setItems(clean);
+                        runProductMatch({
+                          customerId: selectedCustomerId,
+                          customerName: selectedCustomer?.name,
+                          targetItems: clean,
+                          autoDetected: customerAutoDetected,
+                        });
+                      }}
+                      disabled={matchBusy || !selectedCustomerId || items.length === 0}
+                      className="px-4 py-2 rounded text-sm flex items-center justify-center gap-1.5 shrink-0"
+                      style={{
+                        backgroundColor: !selectedCustomerId ? C.border : C.gold,
+                        color: "#fff",
+                        fontWeight: 600,
+                        opacity: matchBusy ? 0.7 : 1,
+                      }}
+                    >
+                      <Sparkles size={14} /> {matchBusy ? "Matching…" : matchedCount > 0 ? "Re-match" : "Match with AI"}
+                    </button>
+                  </div>
+
+                  {matchStatus && (
+                    <div
+                      className="mt-2 px-3 py-2 rounded text-xs flex items-start justify-between gap-2 flex-wrap"
+                      style={{
+                        backgroundColor:
+                          matchStatus.kind === "matched"
+                            ? C.goodSoft
+                            : matchStatus.kind === "error"
+                              ? C.dangerSoft
+                              : C.goldSoft,
+                        color:
+                          matchStatus.kind === "matched"
+                            ? C.good
+                            : matchStatus.kind === "error"
+                              ? C.danger
+                              : C.inkDark,
+                      }}
+                    >
+                      <div className="flex items-start gap-2 min-w-0">
+                        {matchStatus.kind === "matched" ? (
+                          <Check size={14} style={{ marginTop: 1, flexShrink: 0 }} />
+                        ) : matchStatus.kind === "error" ? (
+                          <AlertTriangle size={14} style={{ marginTop: 1, flexShrink: 0 }} />
+                        ) : (
+                          <Sparkles size={14} style={{ marginTop: 1, flexShrink: 0, color: C.gold }} />
+                        )}
+                        <span>{matchStatus.text}</span>
+                      </div>
+                      {matchedCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleRevertAllMatches}
+                          className="inline-flex items-center gap-1 underline shrink-0"
+                          style={{ color: C.ink, fontWeight: 600 }}
+                        >
+                          <Undo2 size={11} /> Revert all ({matchedCount})
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {!matchStatus && !historyLoading && historyError && (
+                    <div className="mt-2 text-xs" style={{ color: C.muted }}>
+                      Purchase history unavailable right now ({historyError})
+                    </div>
+                  )}
                 </div>
-              )}
-              {!matchStatus && !historyLoading && historyError && (
-                <div className="mt-2 text-xs" style={{ color: C.muted }}>
-                  Purchase history unavailable right now ({historyError})
-                </div>
-              )}
-            </div>
+              );
+            })()}
 
             <div className="overflow-x-auto mb-4 rounded" style={{ border: `1px solid ${C.border}` }}>
               <table className="w-full text-sm" style={{ borderCollapse: "collapse" }}>
