@@ -979,6 +979,7 @@ const HISTORY_KEYWORDS = {
   uom: ["uom", "unit", "units", "measure"],
   rate: ["rate", "price", "unit price", "basic rate", "mrp"],
   gst: ["gst", "gst%", "gst %", "tax", "tax%"],
+  date: ["bill date", "invoice date", "date", "inv date"],
   mobile: ["mobile", "phone", "contact", "tel", "cell"],
   email: ["email", "e-mail", "mail"],
 };
@@ -986,11 +987,11 @@ const HISTORY_KEYWORDS = {
 function matchHistoryCategory(cellValue) {
   const t = norm(cellValue);
   if (!t) return null;
-  const order = ["customer", "mobile", "email", "uom", "gst", "rate", "product"];
+  const order = ["customer", "mobile", "email", "date", "uom", "gst", "rate", "product"];
   for (const cat of order) {
     if (cat === "uom" && ["price", "rate", "cost", "amount", "mrp"].some((d) => hasWord(t, d))) continue;
-    if (cat === "rate" && ["gst", "tax", "vat"].some((d) => hasWord(t, d))) continue;
-    if (cat === "product" && ["type", "group"].some((d) => hasWord(t, d))) continue;
+    if (cat === "rate" && ["gst", "tax", "vat", "amount", "total", "cost"].some((d) => hasWord(t, d))) continue;
+    if (cat === "product" && ["type", "group", "amount", "total", "code"].some((d) => hasWord(t, d))) continue;
     if (HISTORY_KEYWORDS[cat].some((k) => hasWord(t, k))) return cat;
   }
   return null;
@@ -998,7 +999,7 @@ function matchHistoryCategory(cellValue) {
 
 function detectHistoryHeaderRow(aoa) {
   let best = { row: 0, score: 0 };
-  const limit = Math.min(20, aoa.length);
+  const limit = Math.min(25, aoa.length);
   for (let r = 0; r < limit; r++) {
     const cats = new Set();
     (aoa[r] || []).forEach((cell) => {
@@ -1011,12 +1012,136 @@ function detectHistoryHeaderRow(aoa) {
 }
 
 function autoMapHistory(aoa, headerRow) {
-  const m = { customer: null, product: null, uom: null, rate: null, gst: null, mobile: null, email: null };
+  const m = { customer: null, product: null, uom: null, rate: null, gst: null, date: null, mobile: null, email: null };
   (aoa[headerRow] || []).forEach((cell, i) => {
     const cat = matchHistoryCategory(cell);
     if (cat && m[cat] == null) m[cat] = i;
   });
   return m;
+}
+
+function isSummaryOrTotalLabel(text) {
+  const t = norm(text);
+  return !t || t === "total" || t === "sub total" || t === "subtotal" || t === "grand total" || t === "page total";
+}
+
+// Detects grouped ERP/Tally "Partywise/Itemwise" reports where each customer name sits
+// alone in Column A above its product rows, with a Total row at the bottom of each group.
+function detectGroupedPartywise(aoa, headerRow, map) {
+  if (map.product == null || map.customer != null) return false;
+  let partyHeaders = 0;
+  let itemsAfterParty = 0;
+  let seenParty = false;
+  const limit = Math.min(aoa.length, headerRow + 400);
+  for (let r = headerRow + 1; r < limit; r++) {
+    const row = aoa[r] || [];
+    const c0 = String(row[0] ?? "").trim();
+    const restEmpty = row.slice(1).every((v) => String(v ?? "").trim() === "");
+    if (c0 && restEmpty) {
+      partyHeaders++;
+      seenParty = true;
+    } else if (seenParty) {
+      const prod = String(row[map.product] ?? "").trim();
+      if (prod && !isSummaryOrTotalLabel(prod)) itemsAfterParty++;
+    }
+    if (partyHeaders >= 2 && itemsAfterParty >= 1) return true;
+  }
+  return partyHeaders >= 1 && itemsAfterParty >= 1;
+}
+
+function parseHistoryDateScore(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  const s = String(raw ?? "").trim();
+  if (!s) return 0;
+  const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+  if (dmy) {
+    const y = dmy[3].length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
+    return Date.UTC(y, Number(dmy[2]) - 1, Number(dmy[1]));
+  }
+  const ts = Date.parse(s);
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
+function normHistoryKey(s) {
+  return String(s ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function parseHistoryDataset(aoa, headerRow, map, groupedMode) {
+  if (!aoa || map.product == null) return { rows: [], rawCount: 0, customerCount: 0 };
+  if (!groupedMode && map.customer == null) return { rows: [], rawCount: 0, customerCount: 0 };
+
+  const dedup = new Map(); // `${custNorm}|${prodNorm}` -> { row, dateScore }
+  const customers = new Set();
+  let rawCount = 0;
+  let currentCustomer = "";
+
+  for (let r = headerRow + 1; r < aoa.length; r++) {
+    const row = aoa[r] || [];
+    if (groupedMode) {
+      const c0 = String(row[0] ?? "").trim();
+      const restEmpty = row.slice(1).every((v) => String(v ?? "").trim() === "");
+      if (c0 && restEmpty) {
+        if (!/^(grand\s*total|sub\s*total|total|page\s+\d+)/i.test(c0)) {
+          currentCustomer = c0;
+        }
+        continue;
+      }
+      // Skip repeated table header rows on multi-page exports.
+      const prodHeaderCheck = String(row[map.product] ?? "").trim();
+      if (/^product\s*name$/i.test(prodHeaderCheck) || /^item\s*name$/i.test(prodHeaderCheck)) continue;
+    }
+
+    const customer = groupedMode ? currentCustomer : String(row[map.customer] ?? "").trim();
+    const product = String(row[map.product] ?? "").trim();
+    if (!customer || !product) continue;
+    if (isSummaryOrTotalLabel(product)) continue;
+
+    const custNorm = normHistoryKey(customer);
+    const prodNorm = normHistoryKey(product);
+    if (!custNorm || !prodNorm) continue;
+
+    rawCount++;
+    customers.add(custNorm);
+
+    const rateNum = map.rate != null ? parseNumeric(row[map.rate]) : NaN;
+    const dateScore = map.date != null ? parseHistoryDateScore(row[map.date]) : 0;
+    const entry = {
+      customer,
+      product,
+      uom: map.uom != null ? String(row[map.uom] ?? "").trim() : "",
+      rate: Number.isNaN(rateNum) ? "" : rateNum,
+      gst: map.gst != null ? normalizeGst(row[map.gst]) : "",
+      mobile: map.mobile != null ? String(row[map.mobile] ?? "").trim() : "",
+      email: map.email != null ? String(row[map.email] ?? "").trim() : "",
+    };
+
+    const key = `${custNorm}|${prodNorm}`;
+    const prev = dedup.get(key);
+    if (!prev || dateScore >= prev.dateScore) {
+      dedup.set(key, {
+        dateScore,
+        row: {
+          ...entry,
+          // Keep the earlier non-empty fields if the newer row left them blank.
+          uom: entry.uom || prev?.row.uom || "",
+          rate: entry.rate !== "" ? entry.rate : (prev?.row.rate ?? ""),
+          gst: entry.gst !== "" ? entry.gst : (prev?.row.gst ?? ""),
+          mobile: entry.mobile || prev?.row.mobile || "",
+          email: entry.email || prev?.row.email || "",
+        },
+      });
+    }
+  }
+
+  return {
+    rows: [...dedup.values()].map((d) => d.row),
+    rawCount,
+    customerCount: customers.size,
+  };
 }
 
 function PurchaseHistoryModal({ onClose, customers, loadingCustomers, dbError, onRefreshCustomers }) {
@@ -1025,8 +1150,10 @@ function PurchaseHistoryModal({ onClose, customers, loadingCustomers, dbError, o
   const [histFileName, setHistFileName] = useState("");
   const [histHeaderRow, setHistHeaderRow] = useState(0);
   const [histCols, setHistCols] = useState([]);
-  const [histMap, setHistMap] = useState({ customer: null, product: null, uom: null, rate: null, gst: null, mobile: null, email: null });
+  const [histMap, setHistMap] = useState({ customer: null, product: null, uom: null, rate: null, gst: null, date: null, mobile: null, email: null });
+  const [groupedMode, setGroupedMode] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState("");
   const [importMsg, setImportMsg] = useState(null); // { kind: "ok" | "err", text }
   const [expandedId, setExpandedId] = useState(null);
   const [expandedProducts, setExpandedProducts] = useState({});
@@ -1047,11 +1174,14 @@ function PurchaseHistoryModal({ onClose, customers, loadingCustomers, dbError, o
           return;
         }
         const hRow = detectHistoryHeaderRow(rows);
+        const mapping = autoMapHistory(rows, hRow);
+        const isGrouped = detectGroupedPartywise(rows, hRow, mapping);
         setHistFileName(file.name);
         setHistAoa(rows);
         setHistHeaderRow(hRow);
         setHistCols(buildColumns(rows, hRow));
-        setHistMap(autoMapHistory(rows, hRow));
+        setHistMap(mapping);
+        setGroupedMode(isGrouped);
       } catch {
         setImportMsg({ kind: "err", text: "Couldn't read this file — use .xlsx, .xls, or .csv." });
       }
@@ -1059,49 +1189,47 @@ function PurchaseHistoryModal({ onClose, customers, loadingCustomers, dbError, o
     reader.readAsArrayBuffer(file);
   };
 
-  const parsedPreview = useMemo(() => {
-    if (!histAoa || histMap.customer == null || histMap.product == null) return [];
-    const out = [];
-    for (let r = histHeaderRow + 1; r < histAoa.length; r++) {
-      const row = histAoa[r] || [];
-      const customer = String(row[histMap.customer] ?? "").trim();
-      const product = String(row[histMap.product] ?? "").trim();
-      if (!customer || !product) continue;
-      const rateNum = histMap.rate != null ? parseNumeric(row[histMap.rate]) : NaN;
-      out.push({
-        customer,
-        product,
-        uom: histMap.uom != null ? String(row[histMap.uom] ?? "").trim() : "",
-        rate: Number.isNaN(rateNum) ? "" : rateNum,
-        gst: histMap.gst != null ? normalizeGst(row[histMap.gst]) : "",
-        mobile: histMap.mobile != null ? String(row[histMap.mobile] ?? "").trim() : "",
-        email: histMap.email != null ? String(row[histMap.email] ?? "").trim() : "",
-      });
-    }
-    return out;
-  }, [histAoa, histHeaderRow, histMap]);
+  const parsedDataset = useMemo(
+    () => parseHistoryDataset(histAoa, histHeaderRow, histMap, groupedMode),
+    [histAoa, histHeaderRow, histMap, groupedMode]
+  );
+  const parsedPreview = parsedDataset.rows;
 
   const doImport = async () => {
     if (parsedPreview.length === 0) return;
     setImporting(true);
     setImportMsg(null);
+    const BATCH = 500;
+    let totalProducts = 0;
+    let totalSkipped = 0;
     try {
-      const resp = await fetch("/api/import-purchases", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rows: parsedPreview }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) throw new Error(data?.error || `Import failed (status ${resp.status}).`);
+      for (let i = 0; i < parsedPreview.length; i += BATCH) {
+        const slice = parsedPreview.slice(i, i + BATCH);
+        setImportProgress(
+          parsedPreview.length > BATCH
+            ? `Importing ${Math.min(i + slice.length, parsedPreview.length)} of ${parsedPreview.length}…`
+            : "Importing to Neon…"
+        );
+        const resp = await fetch("/api/import-purchases", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rows: slice }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data?.error || `Import failed (status ${resp.status}).`);
+        totalProducts += Number(data.productsUpserted || 0);
+        totalSkipped += Number(data.skipped || 0);
+      }
       setImportMsg({
         kind: "ok",
-        text: `Imported ${data.productsUpserted} product${data.productsUpserted === 1 ? "" : "s"} across ${data.customersUpserted} customer${data.customersUpserted === 1 ? "" : "s"}${data.skipped ? ` (${data.skipped} blank/invalid rows skipped)` : ""}.`,
+        text: `Imported ${totalProducts} unique product${totalProducts === 1 ? "" : "s"} across ${parsedDataset.customerCount} customer${parsedDataset.customerCount === 1 ? "" : "s"}${totalSkipped ? ` (${totalSkipped} blank/invalid rows skipped)` : ""}.`,
       });
       await onRefreshCustomers();
     } catch (err) {
       setImportMsg({ kind: "err", text: err?.message || "Import failed." });
     } finally {
       setImporting(false);
+      setImportProgress("");
     }
   };
 
@@ -1223,7 +1351,7 @@ function PurchaseHistoryModal({ onClose, customers, loadingCustomers, dbError, o
                 }}
               >
                 <p className="text-sm mb-3" style={{ color: C.muted }}>
-                  Upload an <strong>.xlsx</strong>, <strong>.xls</strong>, or <strong>.csv</strong> file with at least <strong>Customer</strong> and <strong>Product</strong> columns (optional: UOM, Rate, GST%, Mobile, Email).
+                  Upload a <strong>Partywise/Itemwise Detail Report</strong> (like <em>PartywiseReport.XLS</em>) or a flat <strong>.xlsx / .xls / .csv</strong> with Customer &amp; Product columns.
                 </p>
                 <button
                   type="button"
@@ -1244,19 +1372,35 @@ function PurchaseHistoryModal({ onClose, customers, loadingCustomers, dbError, o
 
               {histAoa && (
                 <div>
+                  <div className="mb-3 px-3 py-2.5 rounded text-xs" style={{ backgroundColor: groupedMode ? C.goldSoft : C.paper, border: `1px solid ${groupedMode ? C.gold : C.border}` }}>
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={groupedMode}
+                        onChange={(e) => setGroupedMode(e.target.checked)}
+                      />
+                      <span>
+                        <strong>Partywise grouped report</strong> — party/customer names appear alone in Column A above their item rows. Total rows and duplicate items are skipped automatically.
+                      </span>
+                    </label>
+                  </div>
+
                   <Field label="Header row">
                     <select
                       value={histHeaderRow}
                       onChange={(e) => {
                         const newRow = parseInt(e.target.value, 10);
+                        const mapping = autoMapHistory(histAoa, newRow);
                         setHistHeaderRow(newRow);
                         setHistCols(buildColumns(histAoa, newRow));
-                        setHistMap(autoMapHistory(histAoa, newRow));
+                        setHistMap(mapping);
+                        setGroupedMode(detectGroupedPartywise(histAoa, newRow, mapping));
                       }}
                       className="w-full px-3 py-2 rounded text-sm"
                       style={selectStyle}
                     >
-                      {Array.from({ length: Math.min(histAoa.length, 20) }, (_, r) => (
+                      {Array.from({ length: Math.min(histAoa.length, 25) }, (_, r) => (
                         <option key={r} value={r}>
                           Row {r + 1}: {(histAoa[r] || []).filter(Boolean).slice(0, 5).join(" | ") || "(blank)"}
                         </option>
@@ -1266,14 +1410,15 @@ function PurchaseHistoryModal({ onClose, customers, loadingCustomers, dbError, o
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4">
                     {[
-                      { key: "customer", label: "Customer column *" },
+                      !groupedMode && { key: "customer", label: "Customer column *" },
                       { key: "product", label: "Product name column *" },
-                      { key: "uom", label: "UOM column (optional)" },
                       { key: "rate", label: "Rate column (optional)" },
+                      { key: "date", label: "Bill Date column (optional — keeps latest rate)" },
+                      { key: "uom", label: "UOM column (optional)" },
                       { key: "gst", label: "GST % column (optional)" },
-                      { key: "mobile", label: "Mobile column (optional)" },
-                      { key: "email", label: "Email column (optional)" },
-                    ].map((f) => (
+                      !groupedMode && { key: "mobile", label: "Mobile column (optional)" },
+                      !groupedMode && { key: "email", label: "Email column (optional)" },
+                    ].filter(Boolean).map((f) => (
                       <Field key={f.key} label={f.label}>
                         <select
                           value={histMap[f.key] ?? ""}
@@ -1293,7 +1438,12 @@ function PurchaseHistoryModal({ onClose, customers, loadingCustomers, dbError, o
                   {parsedPreview.length > 0 && (
                     <div className="mt-2">
                       <div className="text-xs mb-2" style={{ color: C.muted }}>
-                        Ready to import <strong>{parsedPreview.length}</strong> row{parsedPreview.length === 1 ? "" : "s"} (showing first {Math.min(5, parsedPreview.length)}):
+                        Found <strong>{parsedDataset.customerCount}</strong> customer{parsedDataset.customerCount === 1 ? "" : "s"} and{" "}
+                        <strong>{parsedPreview.length}</strong> unique product{parsedPreview.length === 1 ? "" : "s"}
+                        {parsedDataset.rawCount > parsedPreview.length
+                          ? ` (deduplicated from ${parsedDataset.rawCount} line items)`
+                          : ""}{" "}
+                        — showing first {Math.min(5, parsedPreview.length)}:
                       </div>
                       <div className="overflow-x-auto rounded mb-4" style={{ border: `1px solid ${C.border}` }}>
                         <table className="w-full text-xs" style={{ borderCollapse: "collapse" }}>
@@ -1334,7 +1484,7 @@ function PurchaseHistoryModal({ onClose, customers, loadingCustomers, dbError, o
                       opacity: importing ? 0.7 : 1,
                     }}
                   >
-                    {importing ? "Importing to Neon…" : `Import ${parsedPreview.length} row${parsedPreview.length === 1 ? "" : "s"} to Neon`}
+                    {importing ? (importProgress || "Importing to Neon…") : `Import ${parsedPreview.length} unique item${parsedPreview.length === 1 ? "" : "s"} (${parsedDataset.customerCount} customers)`}
                   </button>
                 </div>
               )}

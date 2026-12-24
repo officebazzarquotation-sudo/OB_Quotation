@@ -79,19 +79,26 @@ export default async function handler(req, res) {
   }
 
   try {
-    // Upsert customers and collect their DB ids.
+    // Upsert customers in parallel chunks and collect their DB ids.
     const customerIdByNorm = new Map();
-    for (const [custNorm, c] of customerMap.entries()) {
-      const [row] = await sql`
-        INSERT INTO customers (name, name_norm, mobile, email)
-        VALUES (${c.name}, ${custNorm}, ${c.mobile}, ${c.email})
-        ON CONFLICT (name_norm) DO UPDATE SET
-          mobile = COALESCE(NULLIF(EXCLUDED.mobile, ''), customers.mobile),
-          email = COALESCE(NULLIF(EXCLUDED.email, ''), customers.email),
-          updated_at = now()
-        RETURNING id
-      `;
-      customerIdByNorm.set(custNorm, row.id);
+    const customerEntries = [...customerMap.entries()];
+    const CUST_CHUNK = 15;
+    for (let i = 0; i < customerEntries.length; i += CUST_CHUNK) {
+      const slice = customerEntries.slice(i, i + CUST_CHUNK);
+      await Promise.all(
+        slice.map(async ([custNorm, c]) => {
+          const [row] = await sql`
+            INSERT INTO customers (name, name_norm, mobile, email)
+            VALUES (${c.name}, ${custNorm}, ${c.mobile}, ${c.email})
+            ON CONFLICT (name_norm) DO UPDATE SET
+              mobile = COALESCE(NULLIF(EXCLUDED.mobile, ''), customers.mobile),
+              email = COALESCE(NULLIF(EXCLUDED.email, ''), customers.email),
+              updated_at = now()
+            RETURNING id
+          `;
+          customerIdByNorm.set(custNorm, row.id);
+        })
+      );
     }
 
     // Batch upsert customer_purchases in chunks using parallel parameterized queries.
