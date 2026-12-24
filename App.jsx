@@ -1,4 +1,4 @@
-import React, { useState, useRef, useMemo } from "react";
+import React, { useState, useRef, useMemo, useEffect } from "react";
 import * as XLSX from "xlsx";
 import {
   Upload,
@@ -13,6 +13,9 @@ import {
   Download,
   RotateCcw,
   Sparkles,
+  History,
+  Undo2,
+  X,
 } from "lucide-react";
 
 // ---------- palette / tokens ----------
@@ -969,6 +972,444 @@ const selectStyle = {
   color: C.text,
 };
 
+// ---------- purchase history modal (Neon Postgres) ----------
+const HISTORY_KEYWORDS = {
+  customer: ["customer", "client", "company", "party", "buyer", "customer name", "client name", "party name", "account", "billed to"],
+  product: ["product", "product name", "item", "item name", "material", "particulars", "description", "goods"],
+  uom: ["uom", "unit", "units", "measure"],
+  rate: ["rate", "price", "unit price", "basic rate", "mrp"],
+  gst: ["gst", "gst%", "gst %", "tax", "tax%"],
+  mobile: ["mobile", "phone", "contact", "tel", "cell"],
+  email: ["email", "e-mail", "mail"],
+};
+
+function matchHistoryCategory(cellValue) {
+  const t = norm(cellValue);
+  if (!t) return null;
+  const order = ["customer", "mobile", "email", "uom", "gst", "rate", "product"];
+  for (const cat of order) {
+    if (cat === "uom" && ["price", "rate", "cost", "amount", "mrp"].some((d) => hasWord(t, d))) continue;
+    if (cat === "rate" && ["gst", "tax", "vat"].some((d) => hasWord(t, d))) continue;
+    if (cat === "product" && ["type", "group"].some((d) => hasWord(t, d))) continue;
+    if (HISTORY_KEYWORDS[cat].some((k) => hasWord(t, k))) return cat;
+  }
+  return null;
+}
+
+function detectHistoryHeaderRow(aoa) {
+  let best = { row: 0, score: 0 };
+  const limit = Math.min(20, aoa.length);
+  for (let r = 0; r < limit; r++) {
+    const cats = new Set();
+    (aoa[r] || []).forEach((cell) => {
+      const c = matchHistoryCategory(cell);
+      if (c) cats.add(c);
+    });
+    if (cats.size > best.score) best = { row: r, score: cats.size };
+  }
+  return best.score >= 2 ? best.row : 0;
+}
+
+function autoMapHistory(aoa, headerRow) {
+  const m = { customer: null, product: null, uom: null, rate: null, gst: null, mobile: null, email: null };
+  (aoa[headerRow] || []).forEach((cell, i) => {
+    const cat = matchHistoryCategory(cell);
+    if (cat && m[cat] == null) m[cat] = i;
+  });
+  return m;
+}
+
+function PurchaseHistoryModal({ onClose, customers, loadingCustomers, dbError, onRefreshCustomers }) {
+  const [tab, setTab] = useState("upload");
+  const [histAoa, setHistAoa] = useState(null);
+  const [histFileName, setHistFileName] = useState("");
+  const [histHeaderRow, setHistHeaderRow] = useState(0);
+  const [histCols, setHistCols] = useState([]);
+  const [histMap, setHistMap] = useState({ customer: null, product: null, uom: null, rate: null, gst: null, mobile: null, email: null });
+  const [importing, setImporting] = useState(false);
+  const [importMsg, setImportMsg] = useState(null); // { kind: "ok" | "err", text }
+  const [expandedId, setExpandedId] = useState(null);
+  const [expandedProducts, setExpandedProducts] = useState({});
+  const [deletingId, setDeletingId] = useState(null);
+  const inputRef = useRef(null);
+
+  const handleHistoryFile = (file) => {
+    setImportMsg(null);
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      try {
+        const wb = XLSX.read(new Uint8Array(evt.target.result), { type: "array" });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true });
+        if (!rows || rows.length === 0) {
+          setImportMsg({ kind: "err", text: "This file looks empty." });
+          return;
+        }
+        const hRow = detectHistoryHeaderRow(rows);
+        setHistFileName(file.name);
+        setHistAoa(rows);
+        setHistHeaderRow(hRow);
+        setHistCols(buildColumns(rows, hRow));
+        setHistMap(autoMapHistory(rows, hRow));
+      } catch {
+        setImportMsg({ kind: "err", text: "Couldn't read this file — use .xlsx, .xls, or .csv." });
+      }
+    };
+    reader.readAsArrayBuffer(file);
+  };
+
+  const parsedPreview = useMemo(() => {
+    if (!histAoa || histMap.customer == null || histMap.product == null) return [];
+    const out = [];
+    for (let r = histHeaderRow + 1; r < histAoa.length; r++) {
+      const row = histAoa[r] || [];
+      const customer = String(row[histMap.customer] ?? "").trim();
+      const product = String(row[histMap.product] ?? "").trim();
+      if (!customer || !product) continue;
+      const rateNum = histMap.rate != null ? parseNumeric(row[histMap.rate]) : NaN;
+      out.push({
+        customer,
+        product,
+        uom: histMap.uom != null ? String(row[histMap.uom] ?? "").trim() : "",
+        rate: Number.isNaN(rateNum) ? "" : rateNum,
+        gst: histMap.gst != null ? normalizeGst(row[histMap.gst]) : "",
+        mobile: histMap.mobile != null ? String(row[histMap.mobile] ?? "").trim() : "",
+        email: histMap.email != null ? String(row[histMap.email] ?? "").trim() : "",
+      });
+    }
+    return out;
+  }, [histAoa, histHeaderRow, histMap]);
+
+  const doImport = async () => {
+    if (parsedPreview.length === 0) return;
+    setImporting(true);
+    setImportMsg(null);
+    try {
+      const resp = await fetch("/api/import-purchases", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rows: parsedPreview }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data?.error || `Import failed (status ${resp.status}).`);
+      setImportMsg({
+        kind: "ok",
+        text: `Imported ${data.productsUpserted} product${data.productsUpserted === 1 ? "" : "s"} across ${data.customersUpserted} customer${data.customersUpserted === 1 ? "" : "s"}${data.skipped ? ` (${data.skipped} blank/invalid rows skipped)` : ""}.`,
+      });
+      await onRefreshCustomers();
+    } catch (err) {
+      setImportMsg({ kind: "err", text: err?.message || "Import failed." });
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const toggleExpand = async (id) => {
+    if (expandedId === id) {
+      setExpandedId(null);
+      return;
+    }
+    setExpandedId(id);
+    if (expandedProducts[id]) return;
+    try {
+      const resp = await fetch(`/api/customers?id=${encodeURIComponent(id)}`);
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && Array.isArray(data.products)) {
+        setExpandedProducts((prev) => ({ ...prev, [id]: data.products }));
+      }
+    } catch {
+      /* ignore transient fetch errors on expand */
+    }
+  };
+
+  const handleDeleteCustomer = async (c) => {
+    if (!window.confirm(`Remove "${c.name}" and all ${c.product_count} saved product(s) from purchase history?`)) return;
+    setDeletingId(c.id);
+    try {
+      const resp = await fetch(`/api/customers?id=${encodeURIComponent(c.id)}`, { method: "DELETE" });
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        setImportMsg({ kind: "err", text: data?.error || "Couldn't delete customer." });
+        return;
+      }
+      if (expandedId === c.id) setExpandedId(null);
+      setExpandedProducts((prev) => {
+        const next = { ...prev };
+        delete next[c.id];
+        return next;
+      });
+      await onRefreshCustomers();
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ backgroundColor: "rgba(21, 42, 69, 0.55)" }}
+      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+    >
+      <div
+        className="w-full max-w-3xl rounded-lg shadow-xl overflow-hidden flex flex-col"
+        style={{ backgroundColor: C.card, border: `1px solid ${C.border}`, maxHeight: "90vh" }}
+      >
+        <div className="px-6 py-4 flex items-center justify-between" style={{ borderBottom: `1px solid ${C.border}`, backgroundColor: C.paper }}>
+          <div>
+            <h2 className="text-lg" style={{ fontFamily: SERIF, color: C.inkDark }}>Customer Purchase History</h2>
+            <p className="text-xs" style={{ color: C.muted }}>
+              Stored in Neon Postgres — used to match uploaded items to each customer's previous product names.
+            </p>
+          </div>
+          <button onClick={onClose} aria-label="Close purchase history" className="p-1 rounded" style={{ color: C.muted }}>
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="px-6 pt-3 flex gap-2" style={{ borderBottom: `1px solid ${C.border}` }}>
+          {[
+            { id: "upload", label: "Upload Excel / CSV" },
+            { id: "customers", label: `Saved customers (${customers.length})` },
+          ].map((t) => (
+            <button
+              key={t.id}
+              onClick={() => { setTab(t.id); setImportMsg(null); }}
+              className="px-3 py-2 text-sm"
+              style={{
+                fontWeight: tab === t.id ? 700 : 400,
+                color: tab === t.id ? C.inkDark : C.muted,
+                borderBottom: `2px solid ${tab === t.id ? C.gold : "transparent"}`,
+                marginBottom: -1,
+              }}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="p-6 overflow-y-auto flex-1">
+          {dbError && (
+            <div className="mb-4 px-4 py-3 rounded flex items-start gap-2 text-sm" style={{ backgroundColor: C.dangerSoft, border: `1px solid ${C.danger}`, color: C.danger }}>
+              <AlertTriangle size={16} style={{ marginTop: 2, flexShrink: 0 }} />
+              <span>{dbError}</span>
+            </div>
+          )}
+
+          {importMsg && (
+            <div
+              className="mb-4 px-4 py-3 rounded flex items-start gap-2 text-sm"
+              style={{
+                backgroundColor: importMsg.kind === "ok" ? C.goodSoft : C.dangerSoft,
+                border: `1px solid ${importMsg.kind === "ok" ? C.good : C.danger}`,
+                color: importMsg.kind === "ok" ? C.good : C.danger,
+              }}
+            >
+              {importMsg.kind === "ok" ? <Check size={16} style={{ marginTop: 2, flexShrink: 0 }} /> : <AlertTriangle size={16} style={{ marginTop: 2, flexShrink: 0 }} />}
+              <span>{importMsg.text}</span>
+            </div>
+          )}
+
+          {tab === "upload" && (
+            <div>
+              <div
+                className="rounded-lg p-6 text-center mb-4"
+                style={{ backgroundColor: C.paper, border: `1px dashed ${C.border}` }}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+                  if (f) handleHistoryFile(f);
+                }}
+              >
+                <p className="text-sm mb-3" style={{ color: C.muted }}>
+                  Upload an <strong>.xlsx</strong>, <strong>.xls</strong>, or <strong>.csv</strong> file with at least <strong>Customer</strong> and <strong>Product</strong> columns (optional: UOM, Rate, GST%, Mobile, Email).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => inputRef.current && inputRef.current.click()}
+                  className="px-4 py-2 rounded text-sm"
+                  style={{ backgroundColor: C.ink, color: "#fff", fontWeight: 600 }}
+                >
+                  {histFileName ? `Change file (${histFileName})` : "Choose history file"}
+                </button>
+                <input
+                  ref={inputRef}
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  className="hidden"
+                  onChange={(e) => handleHistoryFile(e.target.files[0])}
+                />
+              </div>
+
+              {histAoa && (
+                <div>
+                  <Field label="Header row">
+                    <select
+                      value={histHeaderRow}
+                      onChange={(e) => {
+                        const newRow = parseInt(e.target.value, 10);
+                        setHistHeaderRow(newRow);
+                        setHistCols(buildColumns(histAoa, newRow));
+                        setHistMap(autoMapHistory(histAoa, newRow));
+                      }}
+                      className="w-full px-3 py-2 rounded text-sm"
+                      style={selectStyle}
+                    >
+                      {Array.from({ length: Math.min(histAoa.length, 20) }, (_, r) => (
+                        <option key={r} value={r}>
+                          Row {r + 1}: {(histAoa[r] || []).filter(Boolean).slice(0, 5).join(" | ") || "(blank)"}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4">
+                    {[
+                      { key: "customer", label: "Customer column *" },
+                      { key: "product", label: "Product name column *" },
+                      { key: "uom", label: "UOM column (optional)" },
+                      { key: "rate", label: "Rate column (optional)" },
+                      { key: "gst", label: "GST % column (optional)" },
+                      { key: "mobile", label: "Mobile column (optional)" },
+                      { key: "email", label: "Email column (optional)" },
+                    ].map((f) => (
+                      <Field key={f.key} label={f.label}>
+                        <select
+                          value={histMap[f.key] ?? ""}
+                          onChange={(e) => setHistMap((m) => ({ ...m, [f.key]: e.target.value === "" ? null : parseInt(e.target.value, 10) }))}
+                          className="w-full px-3 py-2 rounded text-sm"
+                          style={selectStyle}
+                        >
+                          <option value="">{f.label.includes("*") ? "— select —" : "(none)"}</option>
+                          {histCols.map((c) => (
+                            <option key={c.idx} value={c.idx}>{c.letter}: {c.label}</option>
+                          ))}
+                        </select>
+                      </Field>
+                    ))}
+                  </div>
+
+                  {parsedPreview.length > 0 && (
+                    <div className="mt-2">
+                      <div className="text-xs mb-2" style={{ color: C.muted }}>
+                        Ready to import <strong>{parsedPreview.length}</strong> row{parsedPreview.length === 1 ? "" : "s"} (showing first {Math.min(5, parsedPreview.length)}):
+                      </div>
+                      <div className="overflow-x-auto rounded mb-4" style={{ border: `1px solid ${C.border}` }}>
+                        <table className="w-full text-xs" style={{ borderCollapse: "collapse" }}>
+                          <thead>
+                            <tr style={{ backgroundColor: C.paperDark }}>
+                              <th className="px-2 py-1.5 text-left">Customer</th>
+                              <th className="px-2 py-1.5 text-left">Product</th>
+                              <th className="px-2 py-1.5 text-left">UOM</th>
+                              <th className="px-2 py-1.5 text-left">Rate</th>
+                              <th className="px-2 py-1.5 text-left">GST%</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {parsedPreview.slice(0, 5).map((p, idx) => (
+                              <tr key={idx} style={{ borderTop: `1px solid ${C.border}` }}>
+                                <td className="px-2 py-1.5">{p.customer}</td>
+                                <td className="px-2 py-1.5">{p.product}</td>
+                                <td className="px-2 py-1.5">{p.uom || "—"}</td>
+                                <td className="px-2 py-1.5">{p.rate === "" ? "—" : p.rate}</td>
+                                <td className="px-2 py-1.5">{p.gst === "" ? "—" : p.gst}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={doImport}
+                    disabled={importing || parsedPreview.length === 0}
+                    className="px-5 py-2 rounded text-sm"
+                    style={{
+                      backgroundColor: parsedPreview.length === 0 ? C.border : C.gold,
+                      color: "#fff",
+                      fontWeight: 600,
+                      opacity: importing ? 0.7 : 1,
+                    }}
+                  >
+                    {importing ? "Importing to Neon…" : `Import ${parsedPreview.length} row${parsedPreview.length === 1 ? "" : "s"} to Neon`}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === "customers" && (
+            <div>
+              {loadingCustomers ? (
+                <div className="text-sm py-6 text-center" style={{ color: C.muted }}>Loading customers…</div>
+              ) : customers.length === 0 ? (
+                <div className="text-sm py-6 text-center" style={{ color: C.muted }}>
+                  No customers saved yet. Upload an Excel or CSV file in the first tab to seed purchase history.
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {customers.map((c) => {
+                    const isOpen = expandedId === c.id;
+                    const prods = expandedProducts[c.id];
+                    return (
+                      <div key={c.id} className="rounded" style={{ border: `1px solid ${C.border}`, backgroundColor: C.paper }}>
+                        <div className="px-3 py-2.5 flex items-center justify-between gap-2">
+                          <button type="button" onClick={() => toggleExpand(c.id)} className="text-left flex-1">
+                            <div className="text-sm" style={{ fontWeight: 600, color: C.inkDark }}>{c.name}</div>
+                            <div className="text-xs" style={{ color: C.muted }}>
+                              {c.product_count} saved product{c.product_count === 1 ? "" : "s"}
+                              {c.mobile ? ` · ${c.mobile}` : ""}
+                              {c.email ? ` · ${c.email}` : ""}
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteCustomer(c)}
+                            disabled={deletingId === c.id}
+                            title={`Delete ${c.name}`}
+                            aria-label={`Delete ${c.name}`}
+                            className="p-1.5 rounded"
+                            style={{ color: C.danger, opacity: deletingId === c.id ? 0.5 : 1 }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                        {isOpen && (
+                          <div className="px-3 pb-3 pt-1" style={{ borderTop: `1px solid ${C.border}`, backgroundColor: C.card }}>
+                            {!prods ? (
+                              <div className="text-xs py-2" style={{ color: C.muted }}>Loading products…</div>
+                            ) : prods.length === 0 ? (
+                              <div className="text-xs py-2" style={{ color: C.muted }}>No products saved for this customer.</div>
+                            ) : (
+                              <ul className="text-xs flex flex-col gap-1 max-h-48 overflow-y-auto pt-1">
+                                {prods.map((p) => (
+                                  <li key={p.id} className="flex justify-between gap-2">
+                                    <span style={{ color: C.text }}>{p.product_name}</span>
+                                    <span style={{ color: C.muted }}>
+                                      {[p.uom, p.last_rate != null ? `₹${p.last_rate}` : "", p.gst_percent != null ? `${p.gst_percent}% GST` : ""].filter(Boolean).join(" · ")}
+                                    </span>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function QuotationBuilder() {
   const [step, setStep] = useState(1);
   const [error, setError] = useState("");
@@ -1003,6 +1444,118 @@ export default function QuotationBuilder() {
   const [pdfProgress, setPdfProgress] = useState(null); // { done, total } pages while a PDF is being read
   const [aiSplitting, setAiSplitting] = useState(false);
   const [aiExtracting, setAiExtracting] = useState(false);
+
+  // Previous customer purchase history (Neon Postgres + GEMINI_API_KEY_2 matching).
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [historyCustomers, setHistoryCustomers] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [selectedCustomerId, setSelectedCustomerId] = useState("");
+  const [matchBusy, setMatchBusy] = useState(false);
+  const [matchStatus, setMatchStatus] = useState(null); // { kind: "matched" | "not_found" | "no_matches" | "error", text }
+
+  const loadHistoryCustomers = async () => {
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const resp = await fetch("/api/customers");
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setHistoryError(data?.error || `Couldn't load purchase history (status ${resp.status}).`);
+        return;
+      }
+      setHistoryCustomers(Array.isArray(data.customers) ? data.customers : []);
+    } catch {
+      setHistoryError("Couldn't reach the purchase history service.");
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (step === 3 || showHistoryModal) loadHistoryCustomers();
+  }, [step, showHistoryModal]);
+
+  const runProductMatch = async ({ customerId, customerName, mobile, email, targetItems, silentIfUnconfigured = false }) => {
+    const list = targetItems || items;
+    if (!list || list.length === 0) return;
+    if (!customerId && !customerName && !mobile && !email) {
+      setMatchStatus({ kind: "error", text: "Select a saved customer first to match against previous purchases." });
+      return;
+    }
+    setMatchBusy(true);
+    setMatchStatus(null);
+    try {
+      const resp = await fetch("/api/match-products", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          customerId: customerId || undefined,
+          customerName: customerName || undefined,
+          mobile: mobile || undefined,
+          email: email || undefined,
+          items: list.map((it) => ({ material: it.material })),
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = data?.error || `Matching failed (status ${resp.status}).`;
+        if (silentIfUnconfigured && /DATABASE_URL|GEMINI_API_KEY_2/i.test(msg)) return;
+        setMatchStatus({ kind: "error", text: msg });
+        return;
+      }
+      if (!data.found) {
+        setMatchStatus({
+          kind: "not_found",
+          text: customerName
+            ? `No previous purchases found for "${customerName}" — keeping uploaded product names as-is.`
+            : "No previous purchases found for this customer — keeping uploaded product names as-is.",
+        });
+        return;
+      }
+      if (data.customer) {
+        setSelectedCustomerId(String(data.customer.id));
+        setFormInfo((f) => ({
+          ...f,
+          toCompany: f.toCompany || data.customer.name || "",
+          toMobile: f.toMobile || data.customer.mobile || "",
+          toEmail: f.toEmail || data.customer.email || "",
+        }));
+      }
+      const matches = Array.isArray(data.matches) ? data.matches : [];
+      if (matches.length === 0) {
+        setMatchStatus({
+          kind: "no_matches",
+          text: `Found "${data.customer?.name}" (${data.customer?.productCount ?? 0} saved items), but none of the uploaded items matched — keeping uploaded names as-is.`,
+        });
+        return;
+      }
+      const matchByIdx = new Map(matches.map((m) => [m.index, m]));
+      setItems((prev) =>
+        prev.map((it, idx) => {
+          const m = matchByIdx.get(idx);
+          if (!m) return it;
+          return {
+            ...it,
+            material: m.matched,
+            originalMaterial: it.originalMaterial || m.original,
+            matchedFromHistory: true,
+            matchMethod: m.method || "ai",
+          };
+        })
+      );
+      setMatchStatus({
+        kind: "matched",
+        text: `Matched ${matches.length} of ${list.length} item${list.length === 1 ? "" : "s"} from "${data.customer?.name}"'s previous purchases. You can revert any row below.`,
+      });
+    } catch (err) {
+      if (!silentIfUnconfigured) {
+        setMatchStatus({ kind: "error", text: err?.message || "Couldn't reach the AI matching service." });
+      }
+    } finally {
+      setMatchBusy(false);
+    }
+  };
 
   // Multi-sheet workflow: every sheet in the source workbook is mapped and reviewed
   // one at a time (reusing the same step-2/step-3 UI), and its finished item list is
@@ -1103,11 +1656,23 @@ export default function QuotationBuilder() {
         setBillToFound(!!billTo);
         setAoa(null);
         setRawPdfItems(built);
-        setItems(repeatMode === "merge" ? mergeDuplicateItems(built) : built);
+        const displayItems = repeatMode === "merge" ? mergeDuplicateItems(built) : built;
+        setItems(displayItems);
         setSheetQueue([{ name: file.name, rows: null }]);
         setSheetIndex(0);
         setSheetResults([]);
+        setSelectedCustomerId("");
+        setMatchStatus(null);
         setStep(3);
+        if (billTo && (billTo.company || billTo.mobile || billTo.email)) {
+          runProductMatch({
+            customerName: billTo.company,
+            mobile: billTo.mobile,
+            email: billTo.email,
+            targetItems: displayItems,
+            silentIfUnconfigured: true,
+          });
+        }
       } catch (err) {
         const detail = err?.message ? ` (${err.message})` : "";
         setError(
@@ -1271,7 +1836,22 @@ export default function QuotationBuilder() {
   const updateItem = (i, field, value) => {
     setItems((prev) => {
       const next = [...prev];
-      next[i] = { ...next[i], [field]: value, flagged: field === "qty" ? false : next[i].flagged };
+      const cur = next[i];
+      if (field === "material" && cur.matchedFromHistory && value === cur.originalMaterial) {
+        next[i] = { ...cur, material: value, originalMaterial: null, matchedFromHistory: false, matchMethod: null };
+      } else {
+        next[i] = { ...cur, [field]: value, flagged: field === "qty" ? false : cur.flagged };
+      }
+      return next;
+    });
+  };
+
+  const revertItemMatch = (i) => {
+    setItems((prev) => {
+      const next = [...prev];
+      const cur = next[i];
+      if (!cur || !cur.originalMaterial) return prev;
+      next[i] = { ...cur, material: cur.originalMaterial, originalMaterial: null, matchedFromHistory: false, matchMethod: null };
       return next;
     });
   };
@@ -1302,6 +1882,7 @@ export default function QuotationBuilder() {
       setSheetIndex(nextIndex);
       setUsedAiExtract(false);
       setRawPdfItems(null);
+      setMatchStatus(null);
       loadSheetForMapping(sheetQueue[nextIndex]);
       setStep(2);
       return;
@@ -1347,6 +1928,8 @@ export default function QuotationBuilder() {
     setRepeatMode("overall");
     setRawPdfItems(null);
     setUsedAiExtract(false);
+    setSelectedCustomerId("");
+    setMatchStatus(null);
     setDragOverExcel(false);
     setDragOverPdf(false);
     setBillToFound(false);
@@ -1380,18 +1963,28 @@ export default function QuotationBuilder() {
   return (
     <div className="min-h-screen w-full" style={{ backgroundColor: C.paper, color: C.text }}>
       <div className="max-w-4xl mx-auto px-6 py-10">
-        <header className="mb-8">
-          <div className="text-xs tracking-wide mb-1" style={{ color: C.gold, fontWeight: 700 }}>
-            OFFICEBAZZAR
+        <header className="mb-8 flex items-start justify-between gap-4 flex-wrap">
+          <div className="flex-1 min-w-0">
+            <div className="text-xs tracking-wide mb-1" style={{ color: C.gold, fontWeight: 700 }}>
+              OFFICEBAZZAR
+            </div>
+            <h1 className="text-3xl mb-1" style={{ fontFamily: SERIF, color: C.inkDark }}>
+              Quotation Builder
+            </h1>
+            <p className="text-sm" style={{ color: C.muted }}>
+              Drop in any supplier list — the layout, header text, or column order don't matter.
+              It always comes out in your exact quotation format: same colors, fonts and borders,
+              only the data changes.
+            </p>
           </div>
-          <h1 className="text-3xl mb-1" style={{ fontFamily: SERIF, color: C.inkDark }}>
-            Quotation Builder
-          </h1>
-          <p className="text-sm" style={{ color: C.muted }}>
-            Drop in any supplier list — the layout, header text, or column order don't matter.
-            It always comes out in your exact quotation format: same colors, fonts and borders,
-            only the data changes.
-          </p>
+          <button
+            type="button"
+            onClick={() => setShowHistoryModal(true)}
+            className="px-3.5 py-2 rounded text-sm flex items-center gap-2 shrink-0"
+            style={{ backgroundColor: C.card, color: C.ink, border: `1px solid ${C.border}`, fontWeight: 600 }}
+          >
+            <History size={15} /> Purchase History
+          </button>
         </header>
 
         {/* step indicator */}
@@ -1726,12 +2319,98 @@ export default function QuotationBuilder() {
             {(!aoa || usedAiExtract) && rawPdfItems && (
               <RepeatModePicker
                 value={repeatMode}
-                onChange={onRepeatModeChange}
+                onChange={(mode) => { setMatchStatus(null); onRepeatModeChange(mode); }}
                 overallCount={rawPdfItems.length}
                 shownCount={items.length}
                 note="Switching resets any edits made below."
               />
             )}
+
+            {/* Previous customer purchase matching (Neon + GEMINI_API_KEY_2) */}
+            <div className="mt-4 mb-4 p-3.5 rounded" style={{ backgroundColor: C.paper, border: `1px solid ${C.border}` }}>
+              <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                <div className="text-sm flex items-center gap-1.5" style={{ fontWeight: 600, color: C.inkDark }}>
+                  <History size={14} style={{ color: C.gold }} /> Match with previous customer purchases
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowHistoryModal(true)}
+                  className="text-xs underline"
+                  style={{ color: C.ink }}
+                >
+                  Manage purchase history
+                </button>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <select
+                  value={selectedCustomerId}
+                  onChange={(e) => { setSelectedCustomerId(e.target.value); setMatchStatus(null); }}
+                  disabled={historyLoading}
+                  className="flex-1 px-3 py-2 rounded text-sm"
+                  style={selectStyle}
+                >
+                  <option value="">
+                    {historyLoading
+                      ? "Loading saved customers…"
+                      : historyCustomers.length === 0
+                        ? "(No saved customers yet — upload history)"
+                        : "— Select a saved customer (optional) —"}
+                  </option>
+                  {historyCustomers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.product_count} item{c.product_count === 1 ? "" : "s"})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => runProductMatch({ customerId: selectedCustomerId, targetItems: items })}
+                  disabled={matchBusy || !selectedCustomerId || items.length === 0}
+                  className="px-4 py-2 rounded text-sm flex items-center justify-center gap-1.5 shrink-0"
+                  style={{
+                    backgroundColor: !selectedCustomerId ? C.border : C.gold,
+                    color: "#fff",
+                    fontWeight: 600,
+                    opacity: matchBusy ? 0.7 : 1,
+                  }}
+                >
+                  <Sparkles size={14} /> {matchBusy ? "Matching…" : "Match with AI"}
+                </button>
+              </div>
+              {matchStatus && (
+                <div
+                  className="mt-2 px-3 py-2 rounded text-xs flex items-start gap-2"
+                  style={{
+                    backgroundColor:
+                      matchStatus.kind === "matched"
+                        ? C.goodSoft
+                        : matchStatus.kind === "error"
+                          ? C.dangerSoft
+                          : C.goldSoft,
+                    color:
+                      matchStatus.kind === "matched"
+                        ? C.good
+                        : matchStatus.kind === "error"
+                          ? C.danger
+                          : C.inkDark,
+                  }}
+                >
+                  {matchStatus.kind === "matched" ? (
+                    <Check size={14} style={{ marginTop: 1, flexShrink: 0 }} />
+                  ) : matchStatus.kind === "error" ? (
+                    <AlertTriangle size={14} style={{ marginTop: 1, flexShrink: 0 }} />
+                  ) : (
+                    <Sparkles size={14} style={{ marginTop: 1, flexShrink: 0, color: C.gold }} />
+                  )}
+                  <span>{matchStatus.text}</span>
+                </div>
+              )}
+              {!matchStatus && !historyLoading && historyError && (
+                <div className="mt-2 text-xs" style={{ color: C.muted }}>
+                  Purchase history unavailable right now ({historyError})
+                </div>
+              )}
+            </div>
 
             <div className="overflow-x-auto mb-4 rounded" style={{ border: `1px solid ${C.border}` }}>
               <table className="w-full text-sm" style={{ borderCollapse: "collapse" }}>
@@ -1755,8 +2434,21 @@ export default function QuotationBuilder() {
                           value={it.material}
                           onChange={(e) => updateItem(i, "material", e.target.value)}
                           className="w-full px-2 py-1 rounded text-sm"
-                          style={{ border: `1px solid ${C.border}` }}
+                          style={{ border: `1px solid ${it.matchedFromHistory ? C.gold : C.border}` }}
                         />
+                        {it.matchedFromHistory && it.originalMaterial && (
+                          <div className="flex items-center gap-2 mt-1 text-xs" style={{ color: C.gold }}>
+                            <span>was: {it.originalMaterial}</span>
+                            <button
+                              type="button"
+                              onClick={() => revertItemMatch(i)}
+                              className="inline-flex items-center gap-0.5 underline"
+                              style={{ color: C.ink, fontWeight: 600 }}
+                            >
+                              <Undo2 size={11} /> Revert
+                            </button>
+                          </div>
+                        )}
                       </td>
                       <td className="px-2 py-1">
                         <input
@@ -1998,6 +2690,16 @@ export default function QuotationBuilder() {
           </div>
         )}
       </div>
+
+      {showHistoryModal && (
+        <PurchaseHistoryModal
+          onClose={() => setShowHistoryModal(false)}
+          customers={historyCustomers}
+          loadingCustomers={historyLoading}
+          dbError={historyError}
+          onRefreshCustomers={loadHistoryCustomers}
+        />
+      )}
     </div>
   );
 }
