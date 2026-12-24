@@ -12,6 +12,12 @@ export const config = {
 
 const MATCH_BATCH_SIZE = 60;
 
+function toRateNumber(val) {
+  if (val === null || val === undefined || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
 function buildMatchPrompt(uploadedBatch, previousNames) {
   const prevLines = previousNames.map((name, i) => `${i}: ${name}`).join("\n");
   const upLines = uploadedBatch.map((u) => `${u.index}: ${u.material}`).join("\n");
@@ -150,6 +156,7 @@ export default async function handler(req, res) {
   }
 
   let customer;
+  let previousItems = [];
   let previousNames = [];
   try {
     customer = await findCustomer(sql, {
@@ -163,13 +170,14 @@ export default async function handler(req, res) {
     }
 
     const rows = await sql`
-      SELECT product_name
+      SELECT product_name, last_rate
       FROM customer_purchases
       WHERE customer_id = ${customer.id}
       ORDER BY product_name ASC
     `;
-    previousNames = rows.map((r) => r.product_name);
-    if (previousNames.length === 0) {
+    previousItems = rows.map((r) => ({ name: r.product_name, rate: toRateNumber(r.last_rate) }));
+    previousNames = previousItems.map((p) => p.name);
+    if (previousItems.length === 0) {
       return res.status(200).json({
         found: true,
         customer: { id: customer.id, name: customer.name, mobile: customer.mobile, email: customer.email, productCount: 0 },
@@ -181,15 +189,16 @@ export default async function handler(req, res) {
   }
 
   // Exact (case/spacing-insensitive) matches resolve immediately without asking AI.
-  const exactMap = new Map(previousNames.map((name) => [normKey(name), name]));
+  // Return them even when the name is already identical if we have a saved rate to apply.
+  const exactMap = new Map(previousItems.map((item) => [normKey(item.name), item]));
   const matches = [];
   const needAi = [];
 
   for (const u of uploaded) {
     const exact = exactMap.get(normKey(u.material));
     if (exact) {
-      if (exact !== u.material) {
-        matches.push({ index: u.index, original: u.material, matched: exact, method: "exact" });
+      if (exact.name !== u.material || exact.rate !== null) {
+        matches.push({ index: u.index, original: u.material, matched: exact.name, rate: exact.rate, method: "exact" });
       }
     } else {
       needAi.push(u);
@@ -213,12 +222,12 @@ export default async function handler(req, res) {
           const itemIdx = Number(pair[0]);
           const prevIdx = pair[1] === null || pair[1] === undefined || pair[1] === "" ? NaN : Number(pair[1]);
           if (!Number.isInteger(itemIdx) || !originalByIndex.has(itemIdx)) continue;
-          if (!Number.isInteger(prevIdx) || prevIdx < 0 || prevIdx >= previousNames.length) continue;
+          if (!Number.isInteger(prevIdx) || prevIdx < 0 || prevIdx >= previousItems.length) continue;
 
-          const matched = previousNames[prevIdx];
+          const prevItem = previousItems[prevIdx];
           const original = originalByIndex.get(itemIdx);
-          if (matched && matched !== original) {
-            matches.push({ index: itemIdx, original, matched, method: "ai" });
+          if (prevItem?.name && (prevItem.name !== original || prevItem.rate !== null)) {
+            matches.push({ index: itemIdx, original, matched: prevItem.name, rate: prevItem.rate, method: "ai" });
           }
         }
       }

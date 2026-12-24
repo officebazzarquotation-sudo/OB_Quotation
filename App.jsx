@@ -2120,11 +2120,19 @@ export default function QuotationBuilder() {
   }, [showHistoryModal]);
 
   const revertAllMatchesList = (list) =>
-    (list || []).map((it) =>
-      it.matchedFromHistory && it.originalMaterial
-        ? { ...it, material: it.originalMaterial, originalMaterial: null, matchedFromHistory: false, matchMethod: null }
-        : it
-    );
+    (list || []).map((it) => {
+      if (!it.matchedFromHistory && !it.rateFromHistory) return it;
+      return {
+        ...it,
+        material: it.matchedFromHistory && it.originalMaterial ? it.originalMaterial : it.material,
+        originalMaterial: null,
+        matchedFromHistory: false,
+        rate: it.rateFromHistory ? (it.originalRate ?? "") : it.rate,
+        originalRate: undefined,
+        rateFromHistory: false,
+        matchMethod: null,
+      };
+    });
 
   const runProductMatch = async ({
     customerId,
@@ -2194,22 +2202,44 @@ export default function QuotationBuilder() {
         return;
       }
       const matchByIdx = new Map(matches.map((m) => [m.index, m]));
+      let nameChanges = 0;
+      let rateChanges = 0;
+      for (const m of matches) {
+        if (m.matched && m.matched !== m.original) nameChanges++;
+        if (m.rate !== null && m.rate !== undefined && m.rate !== "" && Number.isFinite(Number(m.rate))) rateChanges++;
+      }
       setItems((prev) =>
         prev.map((it, idx) => {
           const m = matchByIdx.get(idx);
           if (!m) return it;
+          const hasNameChange = Boolean(m.matched && m.matched !== m.original);
+          const hasRate = m.rate !== null && m.rate !== undefined && m.rate !== "" && Number.isFinite(Number(m.rate));
+          if (!hasNameChange && !hasRate) return it;
           return {
             ...it,
-            material: m.matched,
-            originalMaterial: it.originalMaterial || m.original,
-            matchedFromHistory: true,
+            material: hasNameChange ? m.matched : it.material,
+            originalMaterial: hasNameChange ? (it.originalMaterial || m.original) : it.originalMaterial,
+            matchedFromHistory: hasNameChange ? true : it.matchedFromHistory,
+            rate: hasRate ? Number(m.rate) : it.rate,
+            originalRate: hasRate ? (it.rateFromHistory ? it.originalRate : it.rate) : it.originalRate,
+            rateFromHistory: hasRate ? true : it.rateFromHistory,
             matchMethod: m.method || "ai",
           };
         })
       );
+      if (nameChanges === 0 && rateChanges === 0) {
+        setMatchStatus({
+          kind: "no_matches",
+          text: `Selected "${data.customer?.name}" (${data.customer?.productCount ?? 0} saved items), but no new names or prices applied.`,
+        });
+        return;
+      }
+      const parts = [];
+      if (nameChanges > 0) parts.push(`${nameChanges} product name${nameChanges === 1 ? "" : "s"}`);
+      if (rateChanges > 0) parts.push(`${rateChanges} price${rateChanges === 1 ? "" : "s"}`);
       setMatchStatus({
         kind: "matched",
-        text: `${autoDetected ? "Auto-detected " : ""}Matched ${matches.length} of ${list.length} item${list.length === 1 ? "" : "s"} from "${data.customer?.name}"'s previous purchases.`,
+        text: `${autoDetected ? "Auto-detected " : ""}"${data.customer?.name}" — applied ${parts.join(" and ")} from previous purchases (of ${list.length} item${list.length === 1 ? "" : "s"}).`,
       });
     } catch (err) {
       if (!silentIfUnconfigured) {
@@ -2349,7 +2379,7 @@ export default function QuotationBuilder() {
 
   const handleRevertAllMatches = () => {
     setItems((prev) => revertAllMatchesList(prev));
-    setMatchStatus({ kind: "no_matches", text: "Reverted all matched items back to the original uploaded names." });
+    setMatchStatus({ kind: "no_matches", text: "Reverted all matched names and prices back to the original uploaded values." });
   };
 
   // Multi-sheet workflow: every sheet in the source workbook is mapped and reviewed
@@ -2655,6 +2685,8 @@ export default function QuotationBuilder() {
       const cur = next[i];
       if (field === "material" && cur.matchedFromHistory && value === cur.originalMaterial) {
         next[i] = { ...cur, material: value, originalMaterial: null, matchedFromHistory: false, matchMethod: null };
+      } else if (field === "rate" && cur.rateFromHistory) {
+        next[i] = { ...cur, rate: value, originalRate: undefined, rateFromHistory: false };
       } else {
         next[i] = { ...cur, [field]: value, flagged: field === "qty" ? false : cur.flagged };
       }
@@ -2667,7 +2699,26 @@ export default function QuotationBuilder() {
       const next = [...prev];
       const cur = next[i];
       if (!cur || !cur.originalMaterial) return prev;
-      next[i] = { ...cur, material: cur.originalMaterial, originalMaterial: null, matchedFromHistory: false, matchMethod: null };
+      next[i] = {
+        ...cur,
+        material: cur.originalMaterial,
+        originalMaterial: null,
+        matchedFromHistory: false,
+        rate: cur.rateFromHistory ? (cur.originalRate ?? "") : cur.rate,
+        originalRate: undefined,
+        rateFromHistory: false,
+        matchMethod: null,
+      };
+      return next;
+    });
+  };
+
+  const revertItemRate = (i) => {
+    setItems((prev) => {
+      const next = [...prev];
+      const cur = next[i];
+      if (!cur || !cur.rateFromHistory) return prev;
+      next[i] = { ...cur, rate: cur.originalRate ?? "", originalRate: undefined, rateFromHistory: false };
       return next;
     });
   };
@@ -3161,7 +3212,7 @@ export default function QuotationBuilder() {
             {/* Previous customer purchase matching (Neon + GEMINI_API_KEY_2) */}
             {(() => {
               const selectedCustomer = historyCustomers.find((c) => String(c.id) === String(selectedCustomerId)) || null;
-              const matchedCount = items.filter((it) => it.matchedFromHistory).length;
+              const matchedCount = items.filter((it) => it.matchedFromHistory || it.rateFromHistory).length;
               const highlightMissing = !selectedCustomer && !historyLoading && !matchBusy;
               return (
                 <div
@@ -3343,8 +3394,27 @@ export default function QuotationBuilder() {
                           onChange={(e) => updateItem(i, "rate", e.target.value === "" ? "" : parseFloat(e.target.value))}
                           placeholder="—"
                           className="w-full px-2 py-1 rounded text-sm"
-                          style={{ border: `1px solid ${C.border}` }}
+                          style={{ border: `1px solid ${it.rateFromHistory ? C.gold : C.border}` }}
                         />
+                        {it.rateFromHistory && (
+                          <div className="flex items-center gap-1.5 mt-1 text-xs" style={{ color: C.gold }}>
+                            <span className="truncate">
+                              {it.originalRate !== "" && it.originalRate !== undefined && it.originalRate !== null && Number(it.originalRate) !== Number(it.rate)
+                                ? `was: ${it.originalRate}`
+                                : "from history"}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => revertItemRate(i)}
+                              className="inline-flex items-center gap-0.5 underline shrink-0"
+                              style={{ color: C.ink, fontWeight: 600 }}
+                              title="Revert price to uploaded value"
+                              aria-label="Revert price"
+                            >
+                              <Undo2 size={10} />
+                            </button>
+                          </div>
+                        )}
                       </td>
                       <td className="px-2 py-1">
                         <input
