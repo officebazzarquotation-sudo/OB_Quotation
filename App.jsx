@@ -2119,9 +2119,12 @@ export default function QuotationBuilder() {
     if (showHistoryModal) loadHistoryCustomers();
   }, [showHistoryModal]);
 
+  const hasNumericRate = (v) =>
+    v !== "" && v !== null && v !== undefined && Number.isFinite(Number(v));
+
   const revertAllMatchesList = (list) =>
     (list || []).map((it) => {
-      if (!it.matchedFromHistory && !it.rateFromHistory) return it;
+      if (!it.matchedFromHistory && !it.rateFromHistory && !it.rateConflict) return it;
       return {
         ...it,
         material: it.matchedFromHistory && it.originalMaterial ? it.originalMaterial : it.material,
@@ -2129,7 +2132,10 @@ export default function QuotationBuilder() {
         matchedFromHistory: false,
         rate: it.rateFromHistory ? (it.originalRate ?? "") : it.rate,
         originalRate: undefined,
+        historyRate: undefined,
         rateFromHistory: false,
+        rateConflict: false,
+        rateChoice: undefined,
         matchMethod: null,
       };
     });
@@ -2203,43 +2209,73 @@ export default function QuotationBuilder() {
       }
       const matchByIdx = new Map(matches.map((m) => [m.index, m]));
       let nameChanges = 0;
-      let rateChanges = 0;
+      let autoAppliedRates = 0;
+      let conflictRates = 0;
       for (const m of matches) {
+        const it = list[m.index];
+        if (!it) continue;
         if (m.matched && m.matched !== m.original) nameChanges++;
-        if (m.rate !== null && m.rate !== undefined && m.rate !== "" && Number.isFinite(Number(m.rate))) rateChanges++;
+        if (hasNumericRate(m.rate)) {
+          const dbRate = Number(m.rate);
+          const upRaw = it.rateFromHistory || it.rateConflict ? it.originalRate : it.rate;
+          if (!hasNumericRate(upRaw)) {
+            autoAppliedRates++;
+          } else if (Math.abs(Number(upRaw) - dbRate) >= 0.005) {
+            conflictRates++;
+          }
+        }
       }
       setItems((prev) =>
         prev.map((it, idx) => {
           const m = matchByIdx.get(idx);
           if (!m) return it;
           const hasNameChange = Boolean(m.matched && m.matched !== m.original);
-          const hasRate = m.rate !== null && m.rate !== undefined && m.rate !== "" && Number.isFinite(Number(m.rate));
-          if (!hasNameChange && !hasRate) return it;
+          const hasDbRate = hasNumericRate(m.rate);
+          const dbRate = hasDbRate ? Number(m.rate) : null;
+          const baseUploadedRate = it.rateFromHistory || it.rateConflict ? it.originalRate : it.rate;
+          const hasUploadedRate = hasNumericRate(baseUploadedRate);
+          const isRateConflict = hasDbRate && hasUploadedRate && Math.abs(Number(baseUploadedRate) - dbRate) >= 0.005;
+          const autoApplyRate = hasDbRate && !hasUploadedRate;
+          if (!hasNameChange && !autoApplyRate && !isRateConflict) return it;
           return {
             ...it,
             material: hasNameChange ? m.matched : it.material,
             originalMaterial: hasNameChange ? (it.originalMaterial || m.original) : it.originalMaterial,
             matchedFromHistory: hasNameChange ? true : it.matchedFromHistory,
-            rate: hasRate ? Number(m.rate) : it.rate,
-            originalRate: hasRate ? (it.rateFromHistory ? it.originalRate : it.rate) : it.originalRate,
-            rateFromHistory: hasRate ? true : it.rateFromHistory,
+            rate: autoApplyRate ? dbRate : it.rate,
+            originalRate: autoApplyRate
+              ? (it.rateFromHistory || it.rateConflict ? it.originalRate : "")
+              : isRateConflict
+                ? Number(baseUploadedRate)
+                : it.originalRate,
+            historyRate: isRateConflict ? dbRate : it.historyRate,
+            rateFromHistory: autoApplyRate ? true : isRateConflict ? false : it.rateFromHistory,
+            rateConflict: isRateConflict ? true : it.rateConflict,
+            rateChoice: isRateConflict ? "uploaded" : it.rateChoice,
             matchMethod: m.method || "ai",
           };
         })
       );
-      if (nameChanges === 0 && rateChanges === 0) {
+      if (nameChanges === 0 && autoAppliedRates === 0 && conflictRates === 0) {
         setMatchStatus({
           kind: "no_matches",
-          text: `Selected "${data.customer?.name}" (${data.customer?.productCount ?? 0} saved items), but no new names or prices applied.`,
+          text: `Selected "${data.customer?.name}" (${data.customer?.productCount ?? 0} saved items), but no new names or prices to apply.`,
         });
         return;
       }
       const parts = [];
       if (nameChanges > 0) parts.push(`${nameChanges} product name${nameChanges === 1 ? "" : "s"}`);
-      if (rateChanges > 0) parts.push(`${rateChanges} price${rateChanges === 1 ? "" : "s"}`);
+      if (autoAppliedRates > 0) parts.push(`${autoAppliedRates} price${autoAppliedRates === 1 ? "" : "s"}`);
+      const conflictNote =
+        conflictRates > 0
+          ? ` ${conflictRates} item${conflictRates === 1 ? " has" : "s have"} a different uploaded rate — choose which rate to use below.`
+          : "";
       setMatchStatus({
         kind: "matched",
-        text: `${autoDetected ? "Auto-detected " : ""}"${data.customer?.name}" — applied ${parts.join(" and ")} from previous purchases (of ${list.length} item${list.length === 1 ? "" : "s"}).`,
+        text:
+          parts.length > 0
+            ? `${autoDetected ? "Auto-detected " : ""}"${data.customer?.name}" — applied ${parts.join(" and ")} from previous purchases (of ${list.length} item${list.length === 1 ? "" : "s"}).${conflictNote}`
+            : `${autoDetected ? "Auto-detected " : ""}"${data.customer?.name}" — matched previous purchases.${conflictNote}`,
       });
     } catch (err) {
       if (!silentIfUnconfigured) {
@@ -2679,14 +2715,48 @@ export default function QuotationBuilder() {
     }
   };
 
+  const applyRateChoiceAll = (choice) => {
+    setItems((prev) =>
+      prev.map((it) => {
+        if (!it.rateConflict) return it;
+        if (choice === "previous") {
+          return { ...it, rate: it.historyRate, rateFromHistory: true, rateChoice: "previous" };
+        }
+        return { ...it, rate: it.originalRate, rateFromHistory: false, rateChoice: "uploaded" };
+      })
+    );
+  };
+
+  const toggleRowRateChoice = (i) => {
+    setItems((prev) => {
+      const next = [...prev];
+      const cur = next[i];
+      if (!cur || !cur.rateConflict) return prev;
+      if (cur.rateChoice === "previous") {
+        next[i] = { ...cur, rate: cur.originalRate, rateFromHistory: false, rateChoice: "uploaded" };
+      } else {
+        next[i] = { ...cur, rate: cur.historyRate, rateFromHistory: true, rateChoice: "previous" };
+      }
+      return next;
+    });
+  };
+
   const updateItem = (i, field, value) => {
     setItems((prev) => {
       const next = [...prev];
       const cur = next[i];
       if (field === "material" && cur.matchedFromHistory && value === cur.originalMaterial) {
         next[i] = { ...cur, material: value, originalMaterial: null, matchedFromHistory: false, matchMethod: null };
-      } else if (field === "rate" && cur.rateFromHistory) {
-        next[i] = { ...cur, rate: value, originalRate: undefined, rateFromHistory: false };
+      } else if (field === "rate" && (cur.rateFromHistory || cur.rateConflict)) {
+        next[i] = {
+          ...cur,
+          rate: value,
+          originalRate: undefined,
+          historyRate: undefined,
+          rateFromHistory: false,
+          rateConflict: false,
+          rateChoice: undefined,
+        };
       } else {
         next[i] = { ...cur, [field]: value, flagged: field === "qty" ? false : cur.flagged };
       }
@@ -2706,7 +2776,10 @@ export default function QuotationBuilder() {
         matchedFromHistory: false,
         rate: cur.rateFromHistory ? (cur.originalRate ?? "") : cur.rate,
         originalRate: undefined,
+        historyRate: undefined,
         rateFromHistory: false,
+        rateConflict: false,
+        rateChoice: undefined,
         matchMethod: null,
       };
       return next;
@@ -2718,7 +2791,11 @@ export default function QuotationBuilder() {
       const next = [...prev];
       const cur = next[i];
       if (!cur || !cur.rateFromHistory) return prev;
-      next[i] = { ...cur, rate: cur.originalRate ?? "", originalRate: undefined, rateFromHistory: false };
+      if (cur.rateConflict) {
+        next[i] = { ...cur, rate: cur.originalRate, rateFromHistory: false, rateChoice: "uploaded" };
+      } else {
+        next[i] = { ...cur, rate: cur.originalRate ?? "", originalRate: undefined, rateFromHistory: false };
+      }
       return next;
     });
   };
@@ -3332,6 +3409,60 @@ export default function QuotationBuilder() {
               );
             })()}
 
+            {/* Uploaded vs. previous purchase rate conflict choice banner */}
+            {(() => {
+              const conflictItems = items.filter((it) => it.rateConflict);
+              if (conflictItems.length === 0) return null;
+              const usingPrevious = conflictItems.filter((it) => it.rateChoice === "previous").length;
+              const usingUploaded = conflictItems.length - usingPrevious;
+              const allUploaded = usingUploaded === conflictItems.length;
+              const allPrevious = usingPrevious === conflictItems.length;
+              return (
+                <div
+                  className="mb-4 p-3.5 rounded flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                  style={{ backgroundColor: C.goldSoft, border: `1px solid ${C.gold}` }}
+                >
+                  <div className="text-xs sm:text-sm min-w-0" style={{ color: C.inkDark }}>
+                    <strong>
+                      {conflictItems.length} item{conflictItems.length === 1 ? " has" : "s have"} both an uploaded rate and a different previous rate.
+                    </strong>{" "}
+                    <span style={{ color: C.text }}>
+                      Which rate should we use?
+                      {!allUploaded && !allPrevious && ` (Currently: ${usingUploaded} uploaded, ${usingPrevious} previous)`}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => applyRateChoiceAll("uploaded")}
+                      className="px-3 py-1.5 rounded text-xs"
+                      style={{
+                        backgroundColor: allUploaded ? C.ink : C.card,
+                        color: allUploaded ? "#fff" : C.inkDark,
+                        border: `1px solid ${allUploaded ? C.ink : C.border}`,
+                        fontWeight: 600,
+                      }}
+                    >
+                      {allUploaded ? "✓ " : ""}Keep Uploaded Rate
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyRateChoiceAll("previous")}
+                      className="px-3 py-1.5 rounded text-xs"
+                      style={{
+                        backgroundColor: allPrevious ? C.gold : C.card,
+                        color: allPrevious ? "#fff" : C.inkDark,
+                        border: `1px solid ${allPrevious ? C.gold : C.border}`,
+                        fontWeight: 600,
+                      }}
+                    >
+                      {allPrevious ? "✓ " : ""}Use Previous Rate
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
             <div className="overflow-x-auto mb-4 rounded" style={{ border: `1px solid ${C.border}` }}>
               <table className="w-full text-sm" style={{ borderCollapse: "collapse" }}>
                 <thead>
@@ -3394,9 +3525,25 @@ export default function QuotationBuilder() {
                           onChange={(e) => updateItem(i, "rate", e.target.value === "" ? "" : parseFloat(e.target.value))}
                           placeholder="—"
                           className="w-full px-2 py-1 rounded text-sm"
-                          style={{ border: `1px solid ${it.rateFromHistory ? C.gold : C.border}` }}
+                          style={{ border: `1px solid ${it.rateFromHistory || it.rateConflict ? C.gold : C.border}` }}
                         />
-                        {it.rateFromHistory && (
+                        {it.rateConflict ? (
+                          <button
+                            type="button"
+                            onClick={() => toggleRowRateChoice(i)}
+                            className="mt-1 text-xs underline text-left block"
+                            style={{ color: it.rateChoice === "previous" ? C.gold : C.ink, fontWeight: 600 }}
+                            title={
+                              it.rateChoice === "previous"
+                                ? "Click to switch back to uploaded rate"
+                                : "Click to use previous purchase rate"
+                            }
+                          >
+                            {it.rateChoice === "previous"
+                              ? `uploaded: ${it.originalRate}`
+                              : `prev: ${it.historyRate}`}
+                          </button>
+                        ) : it.rateFromHistory ? (
                           <div className="flex items-center gap-1.5 mt-1 text-xs" style={{ color: C.gold }}>
                             <span className="truncate">
                               {it.originalRate !== "" && it.originalRate !== undefined && it.originalRate !== null && Number(it.originalRate) !== Number(it.rate)
@@ -3414,7 +3561,7 @@ export default function QuotationBuilder() {
                               <Undo2 size={10} />
                             </button>
                           </div>
-                        )}
+                        ) : null}
                       </td>
                       <td className="px-2 py-1">
                         <input
