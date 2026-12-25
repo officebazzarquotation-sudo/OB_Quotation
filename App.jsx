@@ -2125,6 +2125,7 @@ export default function QuotationBuilder() {
   const [autoDetectHint, setAutoDetectHint] = useState(null); // { status: "none" | "ambiguous" | "not_in_db", query, count }
   const [matchBusy, setMatchBusy] = useState(false);
   const [matchStatus, setMatchStatus] = useState(null); // { kind: "matched" | "not_found" | "no_matches" | "error", text }
+  const [lastRevertedSnapshot, setLastRevertedSnapshot] = useState(null); // { items, matchStatus, count }
   const pendingAutoDetectRef = useRef(null);
   const autoDetectedKeysRef = useRef(new Set());
   const lastBillToRef = useRef(null);
@@ -2196,6 +2197,7 @@ export default function QuotationBuilder() {
     }
     setMatchBusy(true);
     setMatchStatus(null);
+    setLastRevertedSnapshot(null);
     try {
       const resp = await fetch("/api/match-products", {
         method: "POST",
@@ -2449,11 +2451,25 @@ export default function QuotationBuilder() {
     setCustomerAutoDetected(false);
     setAutoDetectHint({ status: "none", query: "", count: 0 });
     setMatchStatus(null);
+    setLastRevertedSnapshot(null);
   };
 
   const handleRevertAllMatches = () => {
+    const revertedCount = items.filter((it) => it.matchedFromHistory || it.rateFromHistory || it.rateConflict).length;
+    setLastRevertedSnapshot({
+      items,
+      matchStatus,
+      count: revertedCount,
+    });
     setItems((prev) => revertAllMatchesList(prev));
     setMatchStatus({ kind: "no_matches", text: "Reverted all matched names and prices back to the original uploaded values." });
+  };
+
+  const handleUndoRevertAll = () => {
+    if (!lastRevertedSnapshot) return;
+    setItems(lastRevertedSnapshot.items);
+    setMatchStatus(lastRevertedSnapshot.matchStatus);
+    setLastRevertedSnapshot(null);
   };
 
   // Multi-sheet workflow: every sheet in the source workbook is mapped and reviewed
@@ -2515,6 +2531,7 @@ export default function QuotationBuilder() {
         setCustomerAutoDetected(false);
         setAutoDetectHint(null);
         setMatchStatus(null);
+        setLastRevertedSnapshot(null);
         lastBillToRef.current = null;
         autoDetectedKeysRef.current = new Set();
         pendingAutoDetectRef.current = null;
@@ -2571,6 +2588,7 @@ export default function QuotationBuilder() {
         setCustomerAutoDetected(false);
         setAutoDetectHint(null);
         setMatchStatus(null);
+        setLastRevertedSnapshot(null);
         lastBillToRef.current = billTo || null;
         autoDetectedKeysRef.current = new Set();
         setStep(3);
@@ -2865,6 +2883,7 @@ export default function QuotationBuilder() {
       setUsedAiExtract(false);
       setRawPdfItems(null);
       setMatchStatus(null);
+      setLastRevertedSnapshot(null);
       loadSheetForMapping(sheetQueue[nextIndex]);
       setStep(2);
       return;
@@ -2914,6 +2933,7 @@ export default function QuotationBuilder() {
     setCustomerAutoDetected(false);
     setAutoDetectHint(null);
     setMatchStatus(null);
+    setLastRevertedSnapshot(null);
     lastBillToRef.current = null;
     autoDetectedKeysRef.current = new Set();
     pendingAutoDetectRef.current = null;
@@ -3317,7 +3337,7 @@ export default function QuotationBuilder() {
             {(!aoa || usedAiExtract) && rawPdfItems && (
               <RepeatModePicker
                 value={repeatMode}
-                onChange={(mode) => { setMatchStatus(null); onRepeatModeChange(mode); }}
+                onChange={(mode) => { setMatchStatus(null); setLastRevertedSnapshot(null); onRepeatModeChange(mode); }}
                 overallCount={rawPdfItems.length}
                 shownCount={items.length}
                 note="Switching resets any edits made below."
@@ -3426,7 +3446,7 @@ export default function QuotationBuilder() {
                         )}
                         <span>{matchStatus.text}</span>
                       </div>
-                      {matchedCount > 0 && (
+                      {matchedCount > 0 ? (
                         <button
                           type="button"
                           onClick={handleRevertAllMatches}
@@ -3435,7 +3455,16 @@ export default function QuotationBuilder() {
                         >
                           <Undo2 size={11} /> Revert all ({matchedCount})
                         </button>
-                      )}
+                      ) : lastRevertedSnapshot ? (
+                        <button
+                          type="button"
+                          onClick={handleUndoRevertAll}
+                          className="inline-flex items-center gap-1 underline shrink-0"
+                          style={{ color: C.ink, fontWeight: 600 }}
+                        >
+                          <RotateCcw size={11} /> Undo ({lastRevertedSnapshot.count})
+                        </button>
+                      ) : null}
                     </div>
                   )}
                   {!matchStatus && !historyLoading && historyError && (
