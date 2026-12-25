@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS customer_purchases (
   product_name_norm TEXT NOT NULL,
   uom TEXT,
   last_rate NUMERIC(12, 2),
+  last_bill_date DATE,
   gst_percent NUMERIC(5, 2),
   last_purchased_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (customer_id, product_name_norm)

@@ -60,10 +60,15 @@ export async function ensureSchema(sql) {
         product_name_norm TEXT NOT NULL,
         uom TEXT,
         last_rate NUMERIC(12, 2),
+        last_bill_date DATE,
         gst_percent NUMERIC(5, 2),
         last_purchased_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         UNIQUE (customer_id, product_name_norm)
       )
+    `;
+    await sql`
+      ALTER TABLE customer_purchases
+      ADD COLUMN IF NOT EXISTS last_bill_date DATE
     `;
     await sql`
       CREATE INDEX IF NOT EXISTS idx_customer_purchases_customer_id

@@ -10,6 +10,44 @@ export const config = {
 
 const MAX_ROWS_PER_IMPORT = 10000;
 
+function parseIsoDate(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    // Excel serial date (typical modern range ~1982–2119)
+    if (raw > 30000 && raw < 80000) {
+      const dt = new Date(Date.UTC(1899, 11, 30) + raw * 86400000);
+      if (!Number.isNaN(dt.getTime())) return dt.toISOString().slice(0, 10);
+    }
+    return null;
+  }
+  const s = String(raw).trim();
+  if (!s) return null;
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) {
+    const dt = new Date(Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3])));
+    if (!Number.isNaN(dt.getTime()) && dt.getUTCMonth() === Number(iso[2]) - 1) {
+      return `${iso[1]}-${iso[2]}-${iso[3]}`;
+    }
+    return null;
+  }
+  const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+  if (dmy) {
+    const y = dmy[3].length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
+    const m = Number(dmy[2]);
+    const d = Number(dmy[1]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      const dt = new Date(Date.UTC(y, m - 1, d));
+      if (!Number.isNaN(dt.getTime()) && dt.getUTCMonth() === m - 1) {
+        return dt.toISOString().slice(0, 10);
+      }
+    }
+    return null;
+  }
+  const ts = Date.parse(s);
+  if (Number.isNaN(ts)) return null;
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
@@ -55,15 +93,35 @@ export default async function handler(req, res) {
     const rate = rateNum !== null && Number.isFinite(rateNum) ? Math.round(rateNum * 100) / 100 : null;
     const gstNum = r?.gst === "" || r?.gst === null || r?.gst === undefined ? null : Number(r.gst);
     const gst = gstNum !== null && Number.isFinite(gstNum) ? Math.round(gstNum * 100) / 100 : null;
+    const billDate = parseIsoDate(r?.billDate);
 
-    purchaseMap.set(`${custNorm}|${prodNorm}`, {
-      custNorm,
-      product,
-      prodNorm,
-      uom,
-      rate,
-      gst,
-    });
+    const key = `${custNorm}|${prodNorm}`;
+    const prev = purchaseMap.get(key);
+    const incomingNewerOrEqual =
+      !prev ||
+      (billDate && !prev.billDate) ||
+      (billDate && prev.billDate && billDate >= prev.billDate) ||
+      (!billDate && !prev.billDate);
+
+    if (incomingNewerOrEqual) {
+      purchaseMap.set(key, {
+        custNorm,
+        product,
+        prodNorm,
+        uom: uom || prev?.uom || null,
+        rate: rate !== null ? rate : (prev?.rate ?? null),
+        gst: gst !== null ? gst : (prev?.gst ?? null),
+        billDate: billDate || prev?.billDate || null,
+      });
+    } else if (prev) {
+      // Older row in the same batch: only backfill fields the newer row left empty.
+      purchaseMap.set(key, {
+        ...prev,
+        uom: prev.uom || uom || null,
+        rate: prev.rate !== null ? prev.rate : rate,
+        gst: prev.gst !== null ? prev.gst : gst,
+      });
+    }
   }
 
   if (purchaseMap.size === 0) {
@@ -111,17 +169,42 @@ export default async function handler(req, res) {
           const customerId = customerIdByNorm.get(p.custNorm);
           return sql`
             INSERT INTO customer_purchases (
-              customer_id, product_name, product_name_norm, uom, last_rate, gst_percent, last_purchased_at
+              customer_id, product_name, product_name_norm, uom, last_rate, last_bill_date, gst_percent, last_purchased_at
             )
             VALUES (
-              ${customerId}, ${p.product}, ${p.prodNorm}, ${p.uom}, ${p.rate}, ${p.gst}, now()
+              ${customerId}, ${p.product}, ${p.prodNorm}, ${p.uom}, ${p.rate}, ${p.billDate}::date, ${p.gst}, now()
             )
             ON CONFLICT (customer_id, product_name_norm) DO UPDATE SET
-              product_name = EXCLUDED.product_name,
+              product_name = CASE
+                WHEN EXCLUDED.last_bill_date IS NOT NULL
+                  AND customer_purchases.last_bill_date IS NOT NULL
+                  AND EXCLUDED.last_bill_date < customer_purchases.last_bill_date
+                THEN customer_purchases.product_name
+                ELSE EXCLUDED.product_name
+              END,
               uom = COALESCE(NULLIF(EXCLUDED.uom, ''), customer_purchases.uom),
-              last_rate = COALESCE(EXCLUDED.last_rate, customer_purchases.last_rate),
+              last_rate = CASE
+                WHEN EXCLUDED.last_rate IS NULL THEN customer_purchases.last_rate
+                WHEN customer_purchases.last_rate IS NULL THEN EXCLUDED.last_rate
+                WHEN EXCLUDED.last_bill_date IS NULL AND customer_purchases.last_bill_date IS NOT NULL THEN customer_purchases.last_rate
+                WHEN customer_purchases.last_bill_date IS NULL THEN EXCLUDED.last_rate
+                WHEN EXCLUDED.last_bill_date >= customer_purchases.last_bill_date THEN EXCLUDED.last_rate
+                ELSE customer_purchases.last_rate
+              END,
+              last_bill_date = CASE
+                WHEN EXCLUDED.last_bill_date IS NULL THEN customer_purchases.last_bill_date
+                WHEN customer_purchases.last_bill_date IS NULL THEN EXCLUDED.last_bill_date
+                WHEN EXCLUDED.last_bill_date >= customer_purchases.last_bill_date THEN EXCLUDED.last_bill_date
+                ELSE customer_purchases.last_bill_date
+              END,
               gst_percent = COALESCE(EXCLUDED.gst_percent, customer_purchases.gst_percent),
-              last_purchased_at = now()
+              last_purchased_at = CASE
+                WHEN EXCLUDED.last_bill_date IS NOT NULL
+                  AND customer_purchases.last_bill_date IS NOT NULL
+                  AND EXCLUDED.last_bill_date < customer_purchases.last_bill_date
+                THEN customer_purchases.last_purchased_at
+                ELSE now()
+              END
           `;
         })
       );

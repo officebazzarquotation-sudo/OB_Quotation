@@ -3,6 +3,8 @@
 //   - kind: "pages"  -> PDF/photo page images (base64 JPEG)
 //   - kind: "sheet"  -> messy spreadsheet rows as plain text
 
+import { fetchGeminiWithRetry } from "./_lib/gemini.js";
+
 const PDF_EXTRACT_PROMPT = `These images are pages from a supplier item request or invoice/bill — could be a printed/typed table, a photographed handwritten note, a filled paper form, or a tax invoice/sales bill with a priced item table. Extract every line item.
 
 Output ONLY compact JSON, no prose, no markdown fences, in exactly this shape:
@@ -88,25 +90,14 @@ export default async function handler(req, res) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   try {
-    const upstream = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts }],
-        generationConfig: {
-          temperature: 0,
-          responseMimeType: "application/json",
-          maxOutputTokens: 8192,
-        },
-      }),
+    const { data } = await fetchGeminiWithRetry(endpoint, {
+      contents: [{ role: "user", parts }],
+      generationConfig: {
+        temperature: 0,
+        responseMimeType: "application/json",
+        maxOutputTokens: 8192,
+      },
     });
-
-    const data = await upstream.json().catch(() => null);
-    if (!upstream.ok) {
-      const message = data?.error?.message || `Gemini API error (status ${upstream.status}).`;
-      const status = upstream.status === 429 ? 429 : upstream.status >= 500 ? 502 : upstream.status;
-      return res.status(status).json({ error: message });
-    }
 
     const candidate = data?.candidates?.[0];
     if (!candidate) {
@@ -125,7 +116,7 @@ export default async function handler(req, res) {
 
     return res.status(200).json({ text, truncated });
   } catch (err) {
-    return res.status(502).json({ error: err?.message || "Failed to contact Gemini API." });
+    return res.status(err?.status || 502).json({ error: err?.message || "Failed to contact Gemini API." });
   }
 }
 

@@ -5,12 +5,99 @@
 // into the database's exact product list, and the server maps it back.
 
 import { getSql, ensureSchema, normKey, normPhone, readBody, handleDbError } from "./_lib/db.js";
+import { fetchGeminiWithRetry } from "./_lib/gemini.js";
 
 export const config = {
   maxDuration: 60,
 };
 
 const MATCH_BATCH_SIZE = 60;
+const LARGE_HISTORY_THRESHOLD = 200;
+const MAX_CANDIDATES_PER_BATCH = 180;
+const CANDIDATES_PER_ITEM = 18;
+
+const CAND_STOP_WORDS = new Set(["the", "and", "for", "with", "pack", "pcs", "nos", "ltr", "ml", "gm", "gsm", "box", "pkt", "set", "of", "in", "to"]);
+
+function tokenizeForScore(str) {
+  return String(str ?? "")
+    .toLowerCase()
+    // Split letter/digit boundaries so "75gsm" matches "75 gsm" and "a4" stays intact cleanly
+    .replace(/([a-z])(\d)/g, "$1 $2")
+    .replace(/(\d)([a-z])/g, "$1 $2")
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(" ")
+    .filter((t) => t && !CAND_STOP_WORDS.has(t));
+}
+
+function makeBigrams(str) {
+  const s = normKey(str).replace(/\s+/g, "");
+  const out = new Set();
+  for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2));
+  return out;
+}
+
+function scoreCandidate(queryTokens, queryBigrams, candTokens, candTokenSet, candBigrams) {
+  let score = 0;
+  for (const qt of queryTokens) {
+    const isNum = /^\d+$/.test(qt);
+    if (candTokenSet.has(qt)) {
+      score += isNum ? 2.5 : Math.min(4, 1.5 + qt.length * 0.4);
+      continue;
+    }
+    if (qt.length >= 3) {
+      if (candTokens.some((ct) => ct.startsWith(qt) || (ct.length >= 3 && qt.startsWith(ct)))) {
+        score += 1.8;
+      }
+    }
+  }
+  if (queryBigrams.size > 0 && candBigrams.size > 0) {
+    let overlap = 0;
+    for (const bg of queryBigrams) {
+      if (candBigrams.has(bg)) overlap++;
+    }
+    score += (overlap / Math.max(queryBigrams.size, candBigrams.size)) * 3.5;
+  }
+  return score;
+}
+
+// For customers with >200 saved items, narrow the DB list per uploaded batch so Gemini
+// stays fast, accurate, and well inside token/rate limits. Returns global indices into
+// previousItems so Gemini still only picks from the customer's real saved product names.
+function selectCandidateIndices(uploadedBatch, previousItems) {
+  if (previousItems.length <= LARGE_HISTORY_THRESHOLD) {
+    return previousItems.map((_, idx) => idx);
+  }
+
+  const candMeta = previousItems.map((item, idx) => {
+    const tokens = tokenizeForScore(item.name);
+    return { idx, tokens, tokenSet: new Set(tokens), bigrams: makeBigrams(item.name) };
+  });
+
+  const bestScoreByIdx = new Map();
+  for (const u of uploadedBatch) {
+    const qTokens = tokenizeForScore(u.material);
+    const qBigrams = makeBigrams(u.material);
+    const scored = [];
+    for (const cm of candMeta) {
+      const s = scoreCandidate(qTokens, qBigrams, cm.tokens, cm.tokenSet, cm.bigrams);
+      if (s > 0.6) scored.push({ idx: cm.idx, s });
+    }
+    scored.sort((a, b) => b.s - a.s);
+    const top = scored.slice(0, CANDIDATES_PER_ITEM);
+    for (const t of top) {
+      const prev = bestScoreByIdx.get(t.idx) ?? 0;
+      if (t.s > prev) bestScoreByIdx.set(t.idx, t.s);
+    }
+  }
+
+  const chosen = [...bestScoreByIdx.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_CANDIDATES_PER_BATCH)
+    .map(([idx]) => idx)
+    .sort((a, b) => a - b);
+
+  return chosen;
+}
 
 function toRateNumber(val) {
   if (val === null || val === undefined || val === "") return null;
@@ -45,29 +132,18 @@ Output ONLY compact JSON, no prose, no markdown fences, in exactly this shape:
 [[<itemIndex>, <prevIndex or null>], ...]`;
 }
 
-async function callGeminiMatch(apiKey, model, uploadedBatch, previousNames) {
+async function callGeminiMatch(apiKey, model, uploadedBatch, candidateNames) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const prompt = buildMatchPrompt(uploadedBatch, previousNames);
+  const prompt = buildMatchPrompt(uploadedBatch, candidateNames);
 
-  const upstream = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0,
-        responseMimeType: "application/json",
-        maxOutputTokens: 4096,
-      },
-    }),
+  const { data } = await fetchGeminiWithRetry(endpoint, {
+    contents: [{ role: "user", parts: [{ text: prompt }] }],
+    generationConfig: {
+      temperature: 0,
+      responseMimeType: "application/json",
+      maxOutputTokens: 4096,
+    },
   });
-
-  const data = await upstream.json().catch(() => null);
-  if (!upstream.ok) {
-    const err = new Error(data?.error?.message || `Gemini API error (status ${upstream.status}).`);
-    err.status = upstream.status === 429 ? 429 : upstream.status >= 500 ? 502 : upstream.status;
-    throw err;
-  }
 
   const candidate = data?.candidates?.[0];
   if (!candidate) return [];
@@ -216,15 +292,18 @@ export default async function handler(req, res) {
     try {
       for (let i = 0; i < needAi.length; i += MATCH_BATCH_SIZE) {
         const batch = needAi.slice(i, i + MATCH_BATCH_SIZE);
-        const pairs = await callGeminiMatch(apiKey, model, batch, previousNames);
+        const candidateGlobalIndices = selectCandidateIndices(batch, previousItems);
+        if (candidateGlobalIndices.length === 0) continue;
+        const candidateNames = candidateGlobalIndices.map((gIdx) => previousNames[gIdx]);
+        const pairs = await callGeminiMatch(apiKey, model, batch, candidateNames);
         for (const pair of pairs) {
           if (!Array.isArray(pair) || pair.length < 2) continue;
           const itemIdx = Number(pair[0]);
-          const prevIdx = pair[1] === null || pair[1] === undefined || pair[1] === "" ? NaN : Number(pair[1]);
+          const localPrevIdx = pair[1] === null || pair[1] === undefined || pair[1] === "" ? NaN : Number(pair[1]);
           if (!Number.isInteger(itemIdx) || !originalByIndex.has(itemIdx)) continue;
-          if (!Number.isInteger(prevIdx) || prevIdx < 0 || prevIdx >= previousItems.length) continue;
+          if (!Number.isInteger(localPrevIdx) || localPrevIdx < 0 || localPrevIdx >= candidateGlobalIndices.length) continue;
 
-          const prevItem = previousItems[prevIdx];
+          const prevItem = previousItems[candidateGlobalIndices[localPrevIdx]];
           const original = originalByIndex.get(itemIdx);
           if (prevItem?.name && (prevItem.name !== original || prevItem.rate !== null)) {
             matches.push({ index: itemIdx, original, matched: prevItem.name, rate: prevItem.rate, method: "ai" });

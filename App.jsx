@@ -1531,17 +1531,40 @@ function detectGroupedPartywise(aoa, headerRow, map) {
   return partyHeaders >= 1 && itemsAfterParty >= 1;
 }
 
-function parseHistoryDateScore(raw) {
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
-  const s = String(raw ?? "").trim();
-  if (!s) return 0;
+function parseHistoryIsoDate(raw) {
+  if (raw === null || raw === undefined || raw === "") return "";
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    if (raw > 30000 && raw < 80000) {
+      const dt = new Date(Date.UTC(1899, 11, 30) + raw * 86400000);
+      if (!Number.isNaN(dt.getTime())) return dt.toISOString().slice(0, 10);
+    }
+    return "";
+  }
+  const s = String(raw).trim();
+  if (!s) return "";
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
   const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
   if (dmy) {
     const y = dmy[3].length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
-    return Date.UTC(y, Number(dmy[2]) - 1, Number(dmy[1]));
+    const m = Number(dmy[2]);
+    const d = Number(dmy[1]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      const dt = new Date(Date.UTC(y, m - 1, d));
+      if (!Number.isNaN(dt.getTime()) && dt.getUTCMonth() === m - 1) {
+        return dt.toISOString().slice(0, 10);
+      }
+    }
+    return "";
   }
   const ts = Date.parse(s);
-  return Number.isNaN(ts) ? 0 : ts;
+  return Number.isNaN(ts) ? "" : new Date(ts).toISOString().slice(0, 10);
+}
+
+function parseHistoryDateScore(raw) {
+  const iso = parseHistoryIsoDate(raw);
+  if (iso) return Date.parse(`${iso}T00:00:00Z`);
+  return 0;
 }
 
 function normHistoryKey(s) {
@@ -1556,7 +1579,7 @@ function parseHistoryDataset(aoa, headerRow, map, groupedMode) {
   if (!aoa || map.product == null) return { rows: [], rawCount: 0, customerCount: 0 };
   if (!groupedMode && map.customer == null) return { rows: [], rawCount: 0, customerCount: 0 };
 
-  const dedup = new Map(); // `${custNorm}|${prodNorm}` -> { row, dateScore }
+  const dedup = new Map(); // `${custNorm}|${prodNorm}` -> { row, dateScore, isCreditNote }
   const customers = new Set();
   let rawCount = 0;
   let currentCustomer = "";
@@ -1589,8 +1612,12 @@ function parseHistoryDataset(aoa, headerRow, map, groupedMode) {
     rawCount++;
     customers.add(custNorm);
 
+    const billRef = `${row[0] ?? ""} ${row[2] ?? ""}`.trim();
+    const isCreditNote = groupedMode && /\bCN\s*[\/\-]/i.test(billRef);
     const rateNum = map.rate != null ? parseNumeric(row[map.rate]) : NaN;
-    const dateScore = map.date != null ? parseHistoryDateScore(row[map.date]) : 0;
+    const rawDate = map.date != null ? row[map.date] : "";
+    const billDate = parseHistoryIsoDate(rawDate);
+    const dateScore = billDate ? Date.parse(`${billDate}T00:00:00Z`) : 0;
     const entry = {
       customer,
       product,
@@ -1599,13 +1626,21 @@ function parseHistoryDataset(aoa, headerRow, map, groupedMode) {
       gst: map.gst != null ? normalizeGst(row[map.gst]) : "",
       mobile: map.mobile != null ? String(row[map.mobile] ?? "").trim() : "",
       email: map.email != null ? String(row[map.email] ?? "").trim() : "",
+      billDate,
     };
 
     const key = `${custNorm}|${prodNorm}`;
     const prev = dedup.get(key);
-    if (!prev || dateScore >= prev.dateScore) {
+    // Prefer regular invoice rows over Credit Notes (CN/...) so returns never overwrite invoice rates.
+    const shouldReplace =
+      !prev ||
+      (prev.isCreditNote && !isCreditNote) ||
+      (prev.isCreditNote === isCreditNote && dateScore >= prev.dateScore);
+
+    if (shouldReplace) {
       dedup.set(key, {
         dateScore,
+        isCreditNote,
         row: {
           ...entry,
           // Keep the earlier non-empty fields if the newer row left them blank.
@@ -1614,8 +1649,11 @@ function parseHistoryDataset(aoa, headerRow, map, groupedMode) {
           gst: entry.gst !== "" ? entry.gst : (prev?.row.gst ?? ""),
           mobile: entry.mobile || prev?.row.mobile || "",
           email: entry.email || prev?.row.email || "",
+          billDate: entry.billDate || prev?.row.billDate || "",
         },
       });
+    } else if (prev && !prev.row.billDate && entry.billDate && !isCreditNote) {
+      dedup.set(key, { ...prev, row: { ...prev.row, billDate: entry.billDate } });
     }
   }
 
