@@ -2504,150 +2504,217 @@ export default function QuotationBuilder() {
     setItems(built);
   };
 
-  const handleFile = (file) => {
+  const handleFiles = async (fileList) => {
     setError("");
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (evt) => {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0) return;
+
+    const allSheets = [];
+    for (const file of files) {
+      if (!/\.xlsx?$/i.test(file.name)) {
+        setError(`"${file.name}" isn't an Excel file. Please choose .xlsx or .xls files.`);
+        return;
+      }
       try {
-        const data = new Uint8Array(evt.target.result);
-        const wb = XLSX.read(data, { type: "array" });
-        const allSheets = wb.SheetNames.map((sheetName) => {
+        const buf = await file.arrayBuffer();
+        const wb = XLSX.read(new Uint8Array(buf), { type: "array" });
+        const nonEmpty = wb.SheetNames.map((sheetName) => {
           const ws = wb.Sheets[sheetName];
           const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true });
-          return { name: sheetName, rows };
+          return { sheetName, rows };
         }).filter((s) => s.rows && s.rows.length > 0);
 
-        if (allSheets.length === 0) {
-          setError("This file looks empty. Please try a different file.");
-          return;
+        const baseName = file.name.replace(/\.[^/.]+$/, "");
+        for (const s of nonEmpty) {
+          const label =
+            files.length === 1
+              ? s.sheetName
+              : nonEmpty.length === 1
+                ? baseName
+                : `${baseName} - ${s.sheetName}`;
+          allSheets.push({ name: label, rows: s.rows, fileName: file.name });
         }
-
-        setSourceName(file.name);
-        setSheetQueue(allSheets);
-        setSheetIndex(0);
-        setSheetResults([]);
-        setSelectedCustomerId("");
-        setCustomerAutoDetected(false);
-        setAutoDetectHint(null);
-        setMatchStatus(null);
-        setLastRevertedSnapshot(null);
-        lastBillToRef.current = null;
-        autoDetectedKeysRef.current = new Set();
-        pendingAutoDetectRef.current = null;
-        loadSheetForMapping(allSheets[0]);
-        setStep(2);
-      } catch (err) {
-        setError("Couldn't read this file — please make sure it's a valid .xlsx or .xls spreadsheet.");
+      } catch {
+        setError(`Couldn't read "${file.name}" — please make sure it's a valid .xlsx or .xls spreadsheet.`);
+        return;
       }
-    };
-    reader.readAsArrayBuffer(file);
+    }
+
+    if (allSheets.length === 0) {
+      setError(files.length === 1 ? "This file looks empty. Please try a different file." : "These files look empty. Please try different files.");
+      return;
+    }
+
+    const displaySource = files.length === 1 ? files[0].name : `${files[0].name} + ${files.length - 1} more`;
+    setSourceName(displaySource);
+    setSheetQueue(allSheets);
+    setSheetIndex(0);
+    setSheetResults([]);
+    setSelectedCustomerId("");
+    setCustomerAutoDetected(false);
+    setAutoDetectHint(null);
+    setMatchStatus(null);
+    setLastRevertedSnapshot(null);
+    lastBillToRef.current = null;
+    autoDetectedKeysRef.current = new Set();
+    pendingAutoDetectRef.current = null;
+    loadSheetForMapping(allSheets[0]);
+    setStep(2);
   };
 
   const IMAGE_TYPES = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
 
-  const handlePdfFile = (file) => {
+  const handlePdfFiles = async (fileList) => {
     setError("");
-    if (!file) return;
-    const isImage = IMAGE_TYPES.includes(file.type) || /\.(jpe?g|png|webp)$/i.test(file.name);
-    const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
-    if (!isImage && !isPdf) {
-      setError("Please choose a PDF, JPG, PNG, or WEBP file.");
-      return;
-    }
-    setPdfProcessing(true);
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0) return;
 
-    const finish = async (getBuilt, notFoundMsg) => {
-      try {
-        const { items: built, billTo } = await getBuilt();
-        if (built.length === 0) {
-          setError(notFoundMsg);
-          return;
-        }
-        setSourceName(file.name);
-        if (billTo) {
-          // Fill the quotation's "To" block from the bill's buyer details (only the parts found).
-          setFormInfo((f) => ({
-            ...f,
-            toCompany: billTo.company || f.toCompany,
-            toAddress: billTo.address || f.toAddress,
-            toName: billTo.name || f.toName,
-            toMobile: billTo.mobile || f.toMobile,
-            toEmail: billTo.email || f.toEmail,
-          }));
-        }
-        setBillToFound(!!billTo);
-        setAoa(null);
-        setRawPdfItems(built);
-        const displayItems = repeatMode === "merge" ? mergeDuplicateItems(built) : built;
-        setItems(displayItems);
-        setSheetQueue([{ name: file.name, rows: null }]);
-        setSheetIndex(0);
-        setSheetResults([]);
-        setSelectedCustomerId("");
-        setCustomerAutoDetected(false);
-        setAutoDetectHint(null);
-        setMatchStatus(null);
-        setLastRevertedSnapshot(null);
-        lastBillToRef.current = billTo || null;
-        autoDetectedKeysRef.current = new Set();
-        setStep(3);
-        queueAutoDetectCustomer({
-          key: `pdf:${file.name}`,
-          billTo: billTo || null,
-          aoaRows: null,
-          hRow: 0,
-          srcName: file.name,
-          shName: "",
-          targetItems: displayItems,
-        });
-      } catch (err) {
-        const detail = err?.message ? ` (${err.message})` : "";
-        setError(
-          `Couldn't extract items from this file automatically${detail}. Please try again or use the Excel upload instead.`
-        );
-      } finally {
-        setPdfProcessing(false);
-        setPdfProgress(null);
+    const classified = [];
+    for (const file of files) {
+      const isImage = IMAGE_TYPES.includes(file.type) || /\.(jpe?g|png|webp)$/i.test(file.name);
+      const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+      if (!isImage && !isPdf) {
+        setError(`"${file.name}" isn't supported here. Please choose PDF, JPG, PNG, or WEBP files.`);
+        return;
       }
-    };
-
-    if (isImage) {
-      imageFileToPageImage(file)
-        .then((img) => finish(() => extractBatchWithSplit([img]), "Couldn't find any items in this image. Please check the file or try the Excel upload instead."))
-        .catch(() => {
-          setError("Couldn't read this image file.");
-          setPdfProcessing(false);
-        });
-      return;
+      classified.push({ file, isImage, isPdf });
     }
 
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      openPdf(evt.target.result)
-        .then((pdf) => {
+    setPdfProcessing(true);
+    setPdfProgress(null);
+
+    try {
+      // Pre-open PDFs and convert images so we can report accurate total page progress across all files.
+      const pdfEntries = [];
+      const imageEntries = [];
+      let totalPages = 0;
+
+      for (const entry of classified) {
+        if (entry.isImage) {
+          const img = await imageFileToPageImage(entry.file).catch(() => {
+            throw new Error(`Couldn't read image "${entry.file.name}".`);
+          });
+          imageEntries.push({ file: entry.file, img });
+          totalPages += 1;
+        } else {
+          const buf = await entry.file.arrayBuffer();
+          const pdf = await openPdf(buf);
           if (pdf.numPages === 0) {
-            setError("This file looks empty. Please try a different one.");
-            setPdfProcessing(false);
-            return;
+            throw new Error(`"${entry.file.name}" looks empty.`);
           }
-          setPdfProgress({ done: 0, total: pdf.numPages });
-          return finish(
-            () => extractItemsFromPdfDocument(pdf, (done, total) => setPdfProgress({ done, total })),
-            "Couldn't find any items in this PDF. Please check the file or try the Excel upload instead."
-          );
-        })
-        .catch((err) => {
-          const detail = err?.message ? ` (${err.message})` : "";
-          setError(`Couldn't extract items from this PDF automatically${detail}. Please try again or use the Excel upload instead.`);
-          setPdfProcessing(false);
+          pdfEntries.push({ file: entry.file, pdf });
+          totalPages += pdf.numPages;
+        }
+      }
+
+      if (totalPages === 0) {
+        setError("These files look empty. Please try different files.");
+        return;
+      }
+
+      setPdfProgress({ done: 0, total: totalPages });
+      let completedPages = 0;
+      const combinedItems = [];
+      let firstBillTo = null;
+
+      // Read all PDF documents (each in page order, parallel batches inside extractItemsFromPdfDocument).
+      for (const pe of pdfEntries) {
+        const res = await extractItemsFromPdfDocument(pe.pdf, (done) => {
+          setPdfProgress({ done: completedPages + done, total: totalPages });
         });
-    };
-    reader.onerror = () => {
-      setError("Couldn't read this PDF file.");
+        completedPages += pe.pdf.numPages;
+        combinedItems.push(...res.items);
+        if (!firstBillTo && res.billTo) firstBillTo = res.billTo;
+      }
+
+      // Read all uploaded images in batches of PDF_BATCH_PAGES (with parallel workers).
+      if (imageEntries.length > 0) {
+        const imgBatches = [];
+        for (let i = 0; i < imageEntries.length; i += PDF_BATCH_PAGES) {
+          imgBatches.push(imageEntries.slice(i, i + PDF_BATCH_PAGES));
+        }
+        const imgResults = new Array(imgBatches.length);
+        let nextIdx = 0;
+        let failure = null;
+
+        const worker = async () => {
+          while (!failure) {
+            const idx = nextIdx++;
+            if (idx >= imgBatches.length) return;
+            const batch = imgBatches[idx];
+            try {
+              imgResults[idx] = await extractBatchWithSplit(batch.map((b) => b.img));
+              completedPages += batch.length;
+              setPdfProgress({ done: completedPages, total: totalPages });
+            } catch (err) {
+              failure = failure || new Error(`${err?.message || "Unknown error"} (while reading "${batch[0].file.name}")`);
+              return;
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(PDF_CONCURRENCY, imgBatches.length) }, worker));
+        if (failure) throw failure;
+        for (const r of imgResults) {
+          combinedItems.push(...r.items);
+          if (!firstBillTo && r.billTo) firstBillTo = r.billTo;
+        }
+      }
+
+      if (combinedItems.length === 0) {
+        setError(
+          files.length === 1
+            ? "Couldn't find any items in this file. Please check the file or try the Excel upload instead."
+            : "Couldn't find any items in these files. Please check the files or try the Excel upload instead."
+        );
+        return;
+      }
+
+      const displaySource = files.length === 1 ? files[0].name : `${files[0].name} + ${files.length - 1} more`;
+      setSourceName(displaySource);
+      if (firstBillTo) {
+        setFormInfo((f) => ({
+          ...f,
+          toCompany: firstBillTo.company || f.toCompany,
+          toAddress: firstBillTo.address || f.toAddress,
+          toName: firstBillTo.name || f.toName,
+          toMobile: firstBillTo.mobile || f.toMobile,
+          toEmail: firstBillTo.email || f.toEmail,
+        }));
+      }
+      setBillToFound(!!firstBillTo);
+      setAoa(null);
+      setRawPdfItems(combinedItems);
+      const displayItems = repeatMode === "merge" ? mergeDuplicateItems(combinedItems) : combinedItems;
+      setItems(displayItems);
+      setSheetQueue([{ name: displaySource, rows: null }]);
+      setSheetIndex(0);
+      setSheetResults([]);
+      setSelectedCustomerId("");
+      setCustomerAutoDetected(false);
+      setAutoDetectHint(null);
+      setMatchStatus(null);
+      setLastRevertedSnapshot(null);
+      lastBillToRef.current = firstBillTo || null;
+      autoDetectedKeysRef.current = new Set();
+      setStep(3);
+      queueAutoDetectCustomer({
+        key: `pdf:${files.map((f) => f.name).join("|")}`,
+        billTo: firstBillTo || null,
+        aoaRows: null,
+        hRow: 0,
+        srcName: files[0].name,
+        shName: "",
+        targetItems: displayItems,
+      });
+    } catch (err) {
+      const detail = err?.message ? ` (${err.message})` : "";
+      setError(
+        `Couldn't extract items automatically${detail}. Please try again or use the Excel upload instead.`
+      );
+    } finally {
       setPdfProcessing(false);
-    };
-    reader.readAsArrayBuffer(file);
+      setPdfProgress(null);
+    }
   };
 
   const onHeaderRowChange = (newRow) => {
@@ -2759,7 +2826,7 @@ export default function QuotationBuilder() {
         billTo: lastBillToRef.current,
         aoaRows: aoa,
         hRow: headerRow,
-        srcName: sourceName,
+        srcName: sheetQueue[sheetIndex]?.fileName || sourceName,
         shName: currentSheetName,
         targetItems: displayItems,
       });
@@ -3027,8 +3094,7 @@ export default function QuotationBuilder() {
             onDrop={(e) => {
               e.preventDefault();
               setDragOverExcel(false);
-              const f = e.dataTransfer.files && e.dataTransfer.files[0];
-              if (f) handleFile(f);
+              if (e.dataTransfer.files && e.dataTransfer.files.length > 0) handleFiles(e.dataTransfer.files);
             }}
           >
             <div className="flex justify-center mb-4">
@@ -3036,26 +3102,30 @@ export default function QuotationBuilder() {
                 <Upload size={28} style={{ color: C.gold }} />
               </div>
             </div>
-            <h2 className="text-lg mb-2" style={{ fontFamily: SERIF }}>Upload a source Excel file</h2>
+            <h2 className="text-lg mb-2" style={{ fontFamily: SERIF }}>Upload source Excel file(s)</h2>
             <p className="text-sm mb-6" style={{ color: C.muted }}>
-              Any layout works — the tool finds the header row and matching columns for you.
-              Supports .xlsx and .xls.
+              Any layout works — select one or multiple .xlsx / .xls files at once and the tool finds
+              the header row and matching columns for every sheet.
             </p>
             <button
               onClick={() => fileInputRef.current && fileInputRef.current.click()}
               className="px-5 py-2 rounded text-sm"
               style={{ backgroundColor: C.ink, color: "#fff", fontWeight: 600 }}
             >
-              Choose file
+              Choose file(s)
             </button>
             <input
               ref={fileInputRef}
               type="file"
               accept=".xlsx,.xls"
+              multiple
               className="hidden"
-              onChange={(e) => handleFile(e.target.files[0])}
+              onChange={(e) => {
+                handleFiles(e.target.files);
+                e.target.value = "";
+              }}
             />
-            <p className="text-xs mt-4" style={{ color: C.muted }}>or drag and drop a file here</p>
+            <p className="text-xs mt-4" style={{ color: C.muted }}>or drag and drop one or more files here</p>
           </div>
         )}
 
@@ -3071,8 +3141,7 @@ export default function QuotationBuilder() {
               e.preventDefault();
               setDragOverPdf(false);
               if (pdfProcessing) return;
-              const f = e.dataTransfer.files && e.dataTransfer.files[0];
-              if (f) handlePdfFile(f);
+              if (e.dataTransfer.files && e.dataTransfer.files.length > 0) handlePdfFiles(e.dataTransfer.files);
             }}
           >
             <div className="flex justify-center mb-4">
@@ -3080,9 +3149,9 @@ export default function QuotationBuilder() {
                 <FileText size={28} style={{ color: C.gold }} />
               </div>
             </div>
-            <h2 className="text-lg mb-2" style={{ fontFamily: SERIF }}>Upload a source PDF or image file</h2>
+            <h2 className="text-lg mb-2" style={{ fontFamily: SERIF }}>Upload source PDF or image file(s)</h2>
             <p className="text-sm mb-6" style={{ color: C.muted }}>
-              Typed item lists, scanned forms, or photographed handwritten notes — read automatically.
+              Select one or multiple PDFs and photos together — all pages are combined into one list.
               Supports .pdf (any number of pages), .jpg, .png, and .webp.
             </p>
             <button
@@ -3094,8 +3163,8 @@ export default function QuotationBuilder() {
               {pdfProcessing
                 ? pdfProgress
                   ? `Reading page ${Math.min(pdfProgress.done + 1, pdfProgress.total)} of ${pdfProgress.total}…`
-                  : "Reading file…"
-                : "Choose file"}
+                  : "Reading file(s)…"
+                : "Choose file(s)"}
             </button>
             {pdfProcessing && pdfProgress && pdfProgress.total > 1 && (
               <div className="mx-auto mt-3 rounded overflow-hidden" style={{ maxWidth: 280, height: 6, backgroundColor: C.border }}>
@@ -3106,10 +3175,14 @@ export default function QuotationBuilder() {
               ref={pdfInputRef}
               type="file"
               accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp"
+              multiple
               className="hidden"
-              onChange={(e) => handlePdfFile(e.target.files[0])}
+              onChange={(e) => {
+                handlePdfFiles(e.target.files);
+                e.target.value = "";
+              }}
             />
-            <p className="text-xs mt-4" style={{ color: C.muted }}>or drag and drop a file here</p>
+            <p className="text-xs mt-4" style={{ color: C.muted }}>or drag and drop one or more files here</p>
           </div>
         )}
 
@@ -3301,7 +3374,7 @@ export default function QuotationBuilder() {
                     billTo: lastBillToRef.current,
                     aoaRows: aoa,
                     hRow: headerRow,
-                    srcName: sourceName,
+                    srcName: sheetQueue[sheetIndex]?.fileName || sourceName,
                     shName: currentSheetName,
                     targetItems: items,
                   });
